@@ -740,6 +740,15 @@ function Widget({ branding, theme } = {}) {
               {/* Honeypot — hidden from humans, bots tend to fill it. Off-screen + aria-hidden + no autocomplete. */}
               <input type="text" name="website" tabIndex={-1} autoComplete="off" aria-hidden="true" value={hp} onChange={e => setHp(e.target.value)} style={{ position: 'absolute', left: '-9999px', width: 1, height: 1, opacity: 0 }} />
               <div style={{ fontSize: 11, color: C.textLight, marginTop: 8 }}>Email or phone — at least one so we can reach you.</div>
+              {/* Consent line, shown only where the host page passes a privacy
+                  link (the TradeLane site). The dealer-embedded widget has no
+                  policy page of its own, so it renders nothing here. */}
+              {B.privacyUrl ? (
+                <div style={{ fontSize: 11, color: C.textLight, marginTop: 10, lineHeight: 1.5 }}>
+                  By tapping "Get my offer", you agree we can contact you about your car by email, phone or text. See our{' '}
+                  <a href={B.privacyUrl} target="_blank" rel="noopener" style={{ color: C.textMid }}>Privacy Policy</a>.
+                </div>
+              ) : null}
               <div style={{ display: 'flex', gap: 8, marginTop: 20 }}>
                 <button style={btnGhost} onClick={() => setStep('details')}>Back</button>
                 <button style={btn} onClick={submit} disabled={submitting}>{submitting ? 'Getting your offer…' : 'Get my offer'}</button>

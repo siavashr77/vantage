@@ -191,6 +191,7 @@ function Hero() {
               title: 'What is it worth?',
               subtitle: 'Start with your VIN, or pick your car.',
               footer: '',
+              privacyUrl: '/privacy',
             }} />
           </div>
         </div>
@@ -404,7 +405,8 @@ function Footer() {
         <Logo light />
         <div style={{ fontSize: 13, lineHeight: 1.6 }}>
           © {new Date().getFullYear()} TradeLane · We buy cars from local owners.<br />
-          Estimates are not a binding offer and may be adjusted after a vehicle inspection.
+          Estimates are not a binding offer and may be adjusted after a vehicle inspection.<br />
+          <a href="/privacy" style={{ color: C.tealLight }}>Privacy Policy</a>
         </div>
       </div>
     </footer>
