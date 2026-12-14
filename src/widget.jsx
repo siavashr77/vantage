@@ -78,8 +78,9 @@ const YEARS = Array.from({ length: 30 }, (_, i) => String(new Date().getFullYear
 
 // Curated common makes for the Make dropdown (same list Vantage uses). A short,
 // reliable list avoids NHTSA's huge/messy "all makes" feed. Models then load
-// from NHTSA for the chosen year+make — free, and the slugified result matches
-// VinAudit's spec_id format, so the market lookup gets clean inputs.
+// from our server, which returns MarketCheck's own names ("Civic Sedan", not
+// NHTSA's "Civic") so the price search finds every comparable car. NHTSA is the
+// fallback when the server can't answer.
 const MAKES = ['Acura','Alfa Romeo','Audi','BMW','Buick','Cadillac','Chevrolet','Chrysler','Dodge','Fiat','Ford','Genesis','GMC','Honda','Hyundai','Infiniti','Jaguar','Jeep','Kia','Land Rover','Lexus','Lincoln','Maserati','Mazda','Mercedes-Benz','MINI','Mitsubishi','Nissan','Polestar','Porsche','Ram','Subaru','Tesla','Toyota','Volkswagen','Volvo']
 
 const _modelsCache = {}
@@ -87,6 +88,14 @@ async function fetchModelsFor(year, make) {
   if (!year || !make) return []
   const key = `${year}|${make}`.toLowerCase()
   if (_modelsCache[key]) return _modelsCache[key]
+  try {
+    const r = await fetch(`${API_BASE}/api/models?year=${encodeURIComponent(year)}&make=${encodeURIComponent(make)}`)
+    const d = r.ok ? await r.json() : null
+    if (Array.isArray(d?.models) && d.models.length) {
+      _modelsCache[key] = d.models
+      return d.models
+    }
+  } catch { /* fall back to NHTSA */ }
   try {
     const url = `https://vpic.nhtsa.dot.gov/api/vehicles/getmodelsformakeyear/make/${encodeURIComponent(make)}/modelyear/${year}?format=json`
     const r = await fetch(url)
@@ -625,14 +634,14 @@ function Widget({ branding, theme } = {}) {
                 <div style={{ display: 'grid', gap: 12 }}>
                   <div>
                     <label style={label}>Year</label>
-                    <select style={input} value={year} onChange={e => { setYear(e.target.value); setModel('') }}>
+                    <select style={input} value={year} onChange={e => { setYear(e.target.value); setModel(''); setTrim('') }}>
                       <option value="">Select year</option>
                       {YEARS.map(y => <option key={y} value={y}>{y}</option>)}
                     </select>
                   </div>
                   <div>
                     <label style={label}>Make</label>
-                    <select style={input} value={make} onChange={e => { setMake(e.target.value); setModel('') }}>
+                    <select style={input} value={make} onChange={e => { setMake(e.target.value); setModel(''); setTrim('') }}>
                       <option value="">Select make</option>
                       {MAKES.map(m => <option key={m} value={m}>{m}</option>)}
                     </select>
@@ -640,20 +649,22 @@ function Widget({ branding, theme } = {}) {
                   <div>
                     <label style={label}>Model {loadingModels && <span style={{ color: C.textLight, fontWeight: 400 }}>loading…</span>}</label>
                     {models.length > 0 ? (
-                      <select style={input} value={model} onChange={e => setModel(e.target.value)} disabled={!make}>
+                      <select style={input} value={model} onChange={e => { setModel(e.target.value); setTrim('') }} disabled={!make}>
                         <option value="">Select model</option>
                         {models.map(m => <option key={m} value={m}>{m}</option>)}
                       </select>
                     ) : (
                       // Fallback to text if NHTSA returns nothing for this year+make,
                       // so no vehicle is ever un-submittable.
-                      <input style={input} value={model} onChange={e => setModel(e.target.value)}
+                      <input style={input} value={model} onChange={e => { setModel(e.target.value); setTrim('') }}
                         placeholder={make ? (loadingModels ? 'Loading models…' : 'Type your model') : 'Choose make first'} disabled={!make} />
                     )}
                   </div>
                   <div>
                     <label style={label}>Trim <span style={{ color: C.textLight, fontWeight: 400 }}>(optional)</span></label>
-                    {trims.length > 0 ? (
+                    {loadingTrims && trims.length === 0 ? (
+                      <select style={input} disabled value=""><option value="">Loading trims…</option></select>
+                    ) : trims.length > 0 ? (
                       <select style={input} value={trim} onChange={e => setTrim(e.target.value)}>
                         <option value="">{loadingTrims ? 'Loading…' : 'Select trim'}</option>
                         {trims.map(t => <option key={t} value={t}>{t}</option>)}
@@ -807,7 +818,9 @@ function Widget({ branding, theme } = {}) {
               <div style={{ fontSize: 13, color: C.textMid, marginBottom: 16, textAlign: 'center' }}>Where should we send your offer?</div>
               <div><label style={label}>Your name</label><input style={input} value={name} onChange={e => setName(e.target.value)} placeholder="Full name" /></div>
               <div style={{ marginTop: 14 }}><label style={label}>Email</label><input style={input} type="email" value={email} onChange={e => setEmail(e.target.value)} placeholder="you@email.com" /></div>
-              <div style={{ marginTop: 14 }}><label style={label}>Phone</label><input style={input} type="tel" value={phone} onChange={e => setPhone(e.target.value)} placeholder="(416) 555-0123" /></div>
+              <div style={{ marginTop: 14 }}><label style={label}>Phone</label><input style={input} type="tel" value={phone} onChange={e => setPhone(e.target.value)} placeholder="(416) 555-0123" />
+                {B.phoneNote ? <div style={{ fontSize: 11, color: C.textLight, marginTop: 6 }}>{B.phoneNote}</div> : null}
+              </div>
               {/* Honeypot — hidden from humans, bots tend to fill it. Off-screen + aria-hidden + no autocomplete. */}
               <input type="text" name="website" tabIndex={-1} autoComplete="off" aria-hidden="true" value={hp} onChange={e => setHp(e.target.value)} style={{ position: 'absolute', left: '-9999px', width: 1, height: 1, opacity: 0 }} />
               <div style={{ fontSize: 11, color: C.textLight, marginTop: 8 }}>Email or phone — at least one so we can reach you. We save what you enter here so we can follow up if you don't finish.</div>
@@ -835,25 +848,33 @@ function Widget({ branding, theme } = {}) {
               {result.withheld ? (
                 <div>
                   <div style={{ fontSize: 40, marginBottom: 8 }}>👋</div>
-                  <div style={{ fontSize: 18, fontWeight: 800, color: C.navy, marginBottom: 10 }}>A specialist will be in touch</div>
+                  <div style={{ fontSize: 18, fontWeight: 800, color: C.navy, marginBottom: 10 }}>A specialist will contact you</div>
                   <div style={{ fontSize: 14, color: C.textMid, lineHeight: 1.5 }}>{result.message}</div>
                 </div>
               ) : result.offerRange ? (
                 <div>
-                  <div style={{ fontSize: 13, color: C.textLight, fontWeight: 600, textTransform: 'uppercase', letterSpacing: 1 }}>Your estimated offer</div>
+                  <div style={{ fontSize: 13, color: C.textLight, fontWeight: 600, textTransform: 'uppercase', letterSpacing: 1 }}>Your offer</div>
                   <div style={{ fontSize: 30, fontWeight: 800, color: C.green, margin: '8px 0' }}>{fmt(result.offerRange.low)} – {fmt(result.offerRange.high)}</div>
-                  <div style={{ fontSize: 13, color: C.textMid, lineHeight: 1.5 }}>This is an estimated range based on current market data. We'll confirm your exact offer after a quick look at your vehicle.</div>
+                  <div style={{ fontSize: 13, color: C.textMid, lineHeight: 1.5 }}>{fmt(result.offerRange.low)} is our starting offer, and it can go up after a quick inspection and a call with us.</div>
+                  {B.haggleLine ? <div style={{ fontSize: 13, color: C.navy, fontWeight: 600, lineHeight: 1.5, marginTop: 8 }}>{B.haggleLine}</div> : null}
+                  {result.compCount ? <div style={{ fontSize: 12, color: C.textLight, lineHeight: 1.5, marginTop: 8 }}>Based on {result.compCount} similar cars for sale within {result.radiusKm || 160} km of you.</div> : null}
                 </div>
               ) : (
                 <div>
                   <div style={{ fontSize: 13, color: C.textLight, fontWeight: 600, textTransform: 'uppercase', letterSpacing: 1 }}>Your instant offer</div>
                   <div style={{ fontSize: 38, fontWeight: 800, color: C.green, margin: '8px 0' }}>{fmt(result.offer)}</div>
                   <div style={{ fontSize: 13, color: C.textMid, lineHeight: 1.5 }}>Based on current market data. Final offer confirmed after a quick inspection.</div>
+                  {result.compCount ? <div style={{ fontSize: 12, color: C.textLight, lineHeight: 1.5, marginTop: 8 }}>Based on {result.compCount} similar cars for sale within {result.radiusKm || 160} km of you.</div> : null}
                 </div>
               )}
               <div style={{ marginTop: 18, padding: '14px', background: C.navyMuted, borderRadius: 10, fontSize: 13, color: C.textMid }}>
                 {result.vehicle && <div style={{ fontWeight: 700, color: C.navy, marginBottom: 4 }}>{result.vehicle.year} {result.vehicle.make} {result.vehicle.model}</div>}
-                We've received your details — our team will reach out shortly to finalize everything.
+                {B.resultFollowUp || "We've received your details. Our team will contact you to finalize everything."}
+                {Array.isArray(B.perks) && B.perks.length > 0 && !result.withheld ? (
+                  <div style={{ display: 'flex', flexWrap: 'wrap', justifyContent: 'center', gap: 6, marginTop: 10 }}>
+                    {B.perks.map(p => <span key={p} style={{ fontSize: 12, fontWeight: 600, color: C.navy, background: '#fff', border: `1px solid ${C.border}`, borderRadius: 20, padding: '4px 10px' }}>{p}</span>)}
+                  </div>
+                ) : null}
               </div>
             </div>
           )}
