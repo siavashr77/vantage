@@ -247,6 +247,22 @@ if (DATABASE_URL) {
     created_at TIMESTAMPTZ DEFAULT now()
   )`).then(() => pool.query(`CREATE INDEX IF NOT EXISTS lvl_ip_idx ON lead_vehicle_lookups (ip, created_at DESC)`))
     .catch(e => console.error('Lookup table init error:', e.message))
+  // Half-finished estimate forms. The widget saves what a visitor has entered
+  // (vehicle, area, step reached and, once typed, contact details) under a
+  // per-visit id, so a seller who quits before "Get my offer" isn't lost.
+  // completed_at is set when the same visit submits the full lead.
+  pool.query(`CREATE TABLE IF NOT EXISTS partial_leads (
+    sid TEXT PRIMARY KEY,
+    dealer_key TEXT,
+    vin TEXT, year TEXT, make TEXT, model TEXT, trim TEXT,
+    postal TEXT, odometer INTEGER,
+    customer_name TEXT, customer_email TEXT, customer_phone TEXT,
+    step TEXT, source TEXT,
+    created_at TIMESTAMPTZ DEFAULT now(),
+    updated_at TIMESTAMPTZ DEFAULT now(),
+    completed_at TIMESTAMPTZ,
+    alerted_at TIMESTAMPTZ
+  )`).catch(e => console.error('Partial leads init error:', e.message))
   // Budget guard: MarketCheck calls this calendar month, one row per month.
   pool.query(`CREATE TABLE IF NOT EXISTS mc_call_log (
     month TEXT PRIMARY KEY,
@@ -1230,6 +1246,56 @@ function photoAttachments(photos) {
     return { filename: `photo-${i + 1}.${ext}`, content: Buffer.from(m[2], 'base64'), contentType: m[1] }
   }).filter(Boolean)
 }
+// Instant acknowledgement to the seller. Makes no promise about how fast an
+// offer comes and says nothing the team hasn't confirmed: free, no obligation,
+// we'll be in touch, reply if anything changed.
+const looksLikeEmail = v => typeof v === 'string' && /^[^\s@<>]+@[^\s@<>]+\.[^\s@<>]+$/.test(v)
+function sellerAutoReplyText(s) {
+  const first = String(s.customerName || '').trim().split(/\s+/)[0] || 'there'
+  const car = s.vehicle ? `your ${s.vehicle}` : 'your car'
+  const lines = [
+    `Hi ${first},`,
+    '',
+    `Thanks for asking TradeLane about ${car}. We've received your details.`,
+    '',
+    s.withheld
+      ? 'Your car needs a closer look before we put a number on it, so someone from our team will contact you to go over it.'
+      : `The estimate on your screen was ${s.customerShown}. It's based on similar cars listed near you, and we confirm the final number after a quick look at the car.`,
+    '',
+    "Next, we'll contact you to confirm a few details and arrange a quick inspection. The estimate is free and there's no obligation to sell.",
+    '',
+    "If anything has changed, like the mileage, damage or a loan on the car, just reply to this email.",
+    '',
+    'TradeLane',
+    'sell@tradelane.ca',
+    'https://tradelane.ca',
+  ]
+  return lines.join('\n')
+}
+
+function partialLeadText(r) {
+  const vehicle = [r.year, r.make, r.model, r.trim].filter(Boolean).join(' ')
+  const stepName = { vehicle: 'Vehicle', details: 'Condition', contact: 'Contact details' }[r.step] || r.step || ''
+  return [
+    'Unfinished estimate: the visitor left before tapping "Get my offer".',
+    '',
+    'Vehicle: ' + (vehicle || 'not entered'),
+    r.vin ? 'VIN: ' + r.vin : '',
+    r.odometer ? 'Odometer: ' + Number(r.odometer).toLocaleString('en-CA') + ' km' : '',
+    r.postal ? 'Area: ' + r.postal : '',
+    '',
+    'Name: ' + (r.customer_name || ''),
+    'Phone: ' + (r.customer_phone || ''),
+    'Email: ' + (r.customer_email || ''),
+    '',
+    'Last step reached: ' + stepName,
+    r.source ? 'Source: ' + r.source : '',
+    'Last activity: ' + new Date(r.updated_at).toLocaleString('en-CA', { timeZone: 'America/Toronto' }),
+    '',
+    'No offer was calculated. Price it in Vantage before calling.',
+  ].filter((l, i, a) => l !== '' || (i > 0 && a[i - 1] !== '')).join('\n')
+}
+
 const MC_HOST = 'https://api.marketcheck.com/v2'
 // ── MarketCheck call accounting ──────────────────────────────────────
 // Every HTTP request to MarketCheck draws from the same monthly quota (500 on
@@ -2839,6 +2905,28 @@ app.post('/api/leads', leadSubmitLimiter, async (req, res) => {
       }
     }
 
+    // This visit finished the form, so its half-finished copy is done.
+    const sid = typeof b.sid === 'string' && /^[a-z0-9-]{8,64}$/i.test(b.sid) ? b.sid : ''
+    if (pool && sid) {
+      pool.query(`UPDATE partial_leads SET completed_at = now() WHERE sid = $1`, [sid]).catch(() => {})
+    }
+
+    // Instant acknowledgement to the seller, first submission only (a
+    // correction or a double-tap doesn't send a second one).
+    if (leadMailer && !duplicate && looksLikeEmail(email)) {
+      leadMailer.sendMail({
+        from: `TradeLane <${SMTP_USER}>`,
+        to: email,
+        replyTo: LEAD_ALERT_TO,
+        subject: 'We got your car details - TradeLane',
+        text: sellerAutoReplyText({
+          customerName: name,
+          vehicle: [year, make, model].filter(Boolean).join(' '),
+          customerShown, withheld: withhold,
+        }),
+      }).catch(e => console.error('seller auto-reply failed:', e.message))
+    }
+
     res.json({
       success: true,
       leadId,
@@ -2859,6 +2947,105 @@ app.post('/api/leads', leadSubmitLimiter, async (req, res) => {
     res.status(500).json({ error: 'Could not process this request. Please try again.' })
   }
 })
+
+// POST /api/leads/partial — the widget saves a half-finished form as the
+// visitor goes. No market lookup and no email here: it only stores what was
+// typed. Unfinished ones with a way to reach the visitor are emailed to the
+// team by sweepPartialLeads once they've gone quiet.
+app.post('/api/leads/partial', strictLimiter, async (req, res) => {
+  try {
+    const b = req.body || {}
+    if (b.website || b.company || b._hp) return res.json({ ok: true })
+    const sid = typeof b.sid === 'string' && /^[a-z0-9-]{8,64}$/i.test(b.sid) ? b.sid : ''
+    if (!sid) return res.status(400).json({ error: 'Bad session' })
+    if (!pool) return res.json({ ok: true, persisted: false })
+    const vin = (b.vin || '').toString().toUpperCase().trim()
+    const step = ['vehicle', 'details', 'contact'].includes(b.step) ? b.step : 'vehicle'
+    const odometer = b.odometer != null && b.odometer !== '' && Number.isFinite(Number(b.odometer))
+      ? Math.max(0, Math.min(2000000, Math.round(Number(b.odometer)))) : null
+    const source = ((b.source || 'widget').toString().trim().toLowerCase()
+      .replace(/[^a-z0-9_-]/g, '').slice(0, 32)) || 'widget'
+    const vals = [
+      sid, cleanStr(b.dealer, 60), isVin(vin) ? vin : null,
+      cleanStr(b.year, 4), cleanStr(b.make, 40), cleanStr(b.model, 60), cleanStr(b.trim, 60),
+      cleanStr(b.postal, 10), odometer,
+      cleanStr(b.customerName, 120), cleanStr(b.customerEmail, 200), cleanStr(b.customerPhone, 40),
+      step, source,
+    ]
+    // COALESCE keeps earlier answers if a later save sends a field blank.
+    await pool.query(
+      `INSERT INTO partial_leads
+         (sid, dealer_key, vin, year, make, model, trim, postal, odometer,
+          customer_name, customer_email, customer_phone, step, source)
+       VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14)
+       ON CONFLICT (sid) DO UPDATE SET
+         dealer_key = COALESCE(EXCLUDED.dealer_key, partial_leads.dealer_key),
+         vin = COALESCE(EXCLUDED.vin, partial_leads.vin),
+         year = COALESCE(EXCLUDED.year, partial_leads.year),
+         make = COALESCE(EXCLUDED.make, partial_leads.make),
+         model = COALESCE(EXCLUDED.model, partial_leads.model),
+         trim = COALESCE(EXCLUDED.trim, partial_leads.trim),
+         postal = COALESCE(EXCLUDED.postal, partial_leads.postal),
+         odometer = COALESCE(EXCLUDED.odometer, partial_leads.odometer),
+         customer_name = COALESCE(EXCLUDED.customer_name, partial_leads.customer_name),
+         customer_email = COALESCE(EXCLUDED.customer_email, partial_leads.customer_email),
+         customer_phone = COALESCE(EXCLUDED.customer_phone, partial_leads.customer_phone),
+         step = EXCLUDED.step,
+         updated_at = now()
+       WHERE partial_leads.completed_at IS NULL`,
+      vals
+    )
+    res.json({ ok: true, persisted: true })
+  } catch (e) {
+    console.error('POST /api/leads/partial error:', e.message)
+    res.status(500).json({ error: 'Could not save progress' })
+  }
+})
+
+// GET /api/leads/partial — unfinished forms for the team, newest first.
+app.get('/api/leads/partial', requireTeamKey, async (req, res) => {
+  if (!pool) return res.json({ success: true, data: [] })
+  try {
+    const r = await pool.query(
+      `SELECT * FROM partial_leads WHERE completed_at IS NULL ORDER BY updated_at DESC LIMIT 500`)
+    res.json({ success: true, data: r.rows })
+  } catch (e) {
+    console.error('GET /api/leads/partial error:', e.message)
+    res.status(500).json({ error: 'Could not load unfinished leads' })
+  }
+})
+
+// Email the team about forms that stopped 20+ minutes ago with a name and a way
+// to reach the visitor. Each is sent once. Rows older than 90 days are deleted:
+// an unfinished form is worth a call this week, not a record to keep.
+const PARTIAL_IDLE_MINUTES = Number(process.env.PARTIAL_IDLE_MINUTES || 20)
+async function sweepPartialLeads() {
+  if (!pool) return
+  try {
+    await pool.query(`DELETE FROM partial_leads WHERE created_at < now() - interval '90 days'`)
+    if (!leadMailer) return
+    const r = await pool.query(
+      `UPDATE partial_leads SET alerted_at = now()
+        WHERE sid IN (
+          SELECT sid FROM partial_leads
+           WHERE completed_at IS NULL AND alerted_at IS NULL
+             AND (coalesce(customer_email,'') <> '' OR coalesce(customer_phone,'') <> '')
+             AND updated_at < now() - make_interval(mins => $1)
+             AND created_at > now() - interval '2 days'
+           LIMIT 20)
+        RETURNING *`, [PARTIAL_IDLE_MINUTES])
+    for (const row of r.rows) {
+      const vehicle = [row.year, row.make, row.model].filter(Boolean).join(' ')
+      leadMailer.sendMail({
+        from: `TradeLane Leads <${SMTP_USER}>`,
+        to: LEAD_ALERT_TO,
+        ...(looksLikeEmail(row.customer_email) ? { replyTo: row.customer_email } : {}),
+        subject: `Unfinished lead: ${vehicle || 'vehicle'} - ${row.customer_name || row.customer_phone || row.customer_email}`,
+        text: partialLeadText(row),
+      }).catch(e => console.error('partial lead email failed:', e.message))
+    }
+  } catch (e) { console.error('partial sweep error:', e.message) }
+}
 
 // NOTE: /api/offer/prefetch was REMOVED. It warmed the market cache while the
 // customer was still filling in the widget, spending a full MarketCheck lookup
@@ -3010,6 +3197,8 @@ app.get('/api/carfax/:vin', strictLimiter, async (req, res) => {
 // never clear anything.
 setTimeout(anonymiseOldLeads, 30 * 1000)
 setInterval(anonymiseOldLeads, 24 * 60 * 60 * 1000)
+setTimeout(sweepPartialLeads, 60 * 1000)
+setInterval(sweepPartialLeads, 5 * 60 * 1000)
 
 app.listen(PORT, () => {
   console.log(`\n✅ Vantage server running on http://localhost:${PORT}`)

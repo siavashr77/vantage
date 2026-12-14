@@ -200,6 +200,7 @@ function Hero() {
               subtitle: 'Start with your VIN, or pick your car.',
               footer: '',
               privacyUrl: '/privacy',
+              shortForm: true,
             }} />
           </div>
         </div>
@@ -263,11 +264,7 @@ function FAQ() {
     },
     {
       q: 'What if I still owe money on the car?',
-      a: `That's normal and not a problem. We deal directly with your lender to pay out the balance. If the car is worth more than you owe, you get the difference; if you owe more than it's worth, the shortfall can often be settled or rolled into your next vehicle. Tell us your lender and payout amount and we'll show you exactly where you stand.`,
-    },
-    {
-      q: 'Do I have to buy a car from you?',
-      a: `No. We'll buy your car outright whether or not you're buying anything. Some people sell and walk away, some are buying elsewhere, some end up buying from us. The estimate is the same either way.`,
+      a: `That's normal. We deal directly with your lender to pay out the loan. If the car is worth more than you owe, you get the difference. If you owe more than it's worth, you pay the shortfall to us in full when you sell. Tell us your lender and payout amount and we'll show you exactly where you stand.`,
     },
     {
       q: 'What do I need to bring?',

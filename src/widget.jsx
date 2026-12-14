@@ -171,6 +171,13 @@ function detectSource() {
 function Widget({ branding, theme } = {}) {
   const sourceRef = useRef(null)
   if (sourceRef.current === null) sourceRef.current = detectSource()
+  // One id per visit, so the half-finished copy of this form is updated in
+  // place and marked done when the visitor submits.
+  const sidRef = useRef(null)
+  if (sidRef.current === null) {
+    try { sidRef.current = crypto.randomUUID() }
+    catch { sidRef.current = 'v' + Date.now().toString(36) + Math.random().toString(36).slice(2, 10) }
+  }
   // TradeLane supplies its own brand colours; Vantage and the standalone embed
   // use the defaults. Merging rather than replacing means a host only has to
   // name the colours it actually wants to change.
@@ -281,6 +288,7 @@ function Widget({ branding, theme } = {}) {
   const [lienBalance, setLienBalance] = useState('')
   const [photos, setPhotos] = useState([])             // compressed data-URLs
   const [photoBusy, setPhotoBusy] = useState(false)
+  const [showMore, setShowMore] = useState(false)     // short form: optional extras hidden until asked
 
   // Contact
   const [name, setName] = useState('')
@@ -363,6 +371,35 @@ function Widget({ branding, theme } = {}) {
     setError(''); setFsa(f); setFsaConfirmed(true); setAskFsa(false)
   }
 
+  // Save what has been entered so far. Fire-and-forget: progress saving must
+  // never slow the form down or show the visitor an error.
+  function savePartial(stepName, extra = {}) {
+    if (!vehicle) return
+    try {
+      fetch(`${API_BASE}/api/leads/partial`, {
+        method: 'POST', headers: { 'Content-Type': 'application/json' }, keepalive: true,
+        body: JSON.stringify({
+          sid: sidRef.current, step: stepName, dealer: DEALER, source: sourceRef.current,
+          vin: vehicle.vin || '', year: vehicle.year, make: vehicle.make, model: vehicle.model, trim: vehicle.trim,
+          postal: fsa || '', odometer: odometer || null, website: hp,
+          ...extra,
+        }),
+      }).catch(() => {})
+    } catch {}
+  }
+
+  // Save the car as soon as it's identified (VIN decoded or year/make/model picked).
+  useEffect(() => { if (vehicle) savePartial('vehicle') }, [vehicle])
+
+  // On the contact step, save name/email/phone a moment after typing stops.
+  useEffect(() => {
+    if (step !== 'contact' || (!email.trim() && !phone.trim())) return
+    const t = setTimeout(() => savePartial('contact', {
+      customerName: name.trim(), customerEmail: email.trim(), customerPhone: phone.trim(),
+    }), 1500)
+    return () => clearTimeout(t)
+  }, [step, name, email, phone])
+
   async function submit() {
     setError('')
     if (!name.trim()) { setError('Please enter your name.'); return }
@@ -387,6 +424,7 @@ function Widget({ branding, theme } = {}) {
       photos,
       dealer: DEALER,
       source: sourceRef.current,
+      sid: sidRef.current,
     }
     try {
       const r = await fetch(`${API_BASE}/api/leads`, {
@@ -453,6 +491,39 @@ function Widget({ branding, theme } = {}) {
     ? { display: 'flex', flexDirection: 'column', flex: 1, minHeight: 0, background: C.card }
     : card
 
+  const trustLine = B.shortForm ? (
+    <div style={{ display: 'flex', justifyContent: 'center', flexWrap: 'wrap', gap: 14, marginTop: 12, fontSize: 12, color: C.textMid }}>
+      {['Free', 'No obligation to sell', 'About a minute'].map(t => (
+        <span key={t}><span style={{ color: C.teal, fontWeight: 700 }}>✓</span> {t}</span>
+      ))}
+    </div>
+  ) : null
+  const ownershipBlock = (
+    <>
+              {/* Ownership / lien */}
+              <div style={{ marginTop: 16 }}>
+                <label style={label}>{B.shortForm ? <>Any loan or lease on it? <span style={{ color: C.textLight, fontWeight: 400 }}>(optional)</span></> : 'Do you own it, or is there a loan or lease?'}</label>
+                <div style={{ display: 'flex', gap: 6 }}>
+                  {(B.shortForm ? [['owned', 'No'], ['financed', 'Loan'], ['leased', 'Lease']] : [['owned', 'Owned'], ['financed', 'Financed'], ['leased', 'Leased']]).map(([v, l]) => (
+                    <button key={v} onClick={() => setOwnership(v)} style={{ flex: 1, padding: '10px 4px', borderRadius: 9, cursor: 'pointer', fontWeight: 600, fontSize: 13, border: `1.5px solid ${ownership === v ? SEL : C.border}`, background: ownership === v ? SELBG : '#fff', color: C.navy }}>{l}</button>
+                  ))}
+                </div>
+              </div>
+              {(ownership === 'financed' || ownership === 'leased') && (
+                <div style={{ display: 'flex', gap: 12, marginTop: 12 }}>
+                  {(!B.shortForm || showMore) && <div style={{ flex: 1.4 }}>
+                    <label style={label}>Lender <span style={{ color: C.textLight, fontWeight: 400 }}>(if known)</span></label>
+                    <input style={input} value={lienHolder} onChange={e => setLienHolder(e.target.value)} placeholder="e.g. TD Auto Finance" />
+                  </div>}
+                  <div style={{ flex: 1 }}>
+                    <label style={label}>Balance owing{B.shortForm && <span style={{ color: C.textLight, fontWeight: 400 }}> (optional)</span>}</label>
+                    <input style={input} type="number" value={lienBalance} onChange={e => setLienBalance(e.target.value)} placeholder="$" />
+                  </div>
+                </div>
+              )}
+
+    </>
+  )
   return (
     <div id="widget-root">
       {scanning && (
@@ -622,9 +693,10 @@ function Widget({ branding, theme } = {}) {
               )}
 
               {/* Proceed when vehicle + location ready */}
-              {(vinLocked || vehicle) && fsaConfirmed && (
-                <button style={{ ...btn, marginTop: 16 }} onClick={() => { setError(''); setFocusMode(true); setStep('details') }}>Next</button>
-              )}
+              {(vinLocked || vehicle) && fsaConfirmed && (<>
+                <button style={{ ...btn, marginTop: 16 }} onClick={() => { setError(''); setFocusMode(true); savePartial('details'); setStep('details') }}>Next</button>
+                {trustLine}
+              </>)}
               {errBox}
             </div>
           )}
@@ -651,6 +723,15 @@ function Widget({ branding, theme } = {}) {
                 </div>
               )}
 
+              {B.shortForm && ownershipBlock}
+
+              {B.shortForm && !showMore && (
+                <button type="button" onClick={() => setShowMore(true)} style={{ marginTop: 16, background: 'none', border: 'none', padding: 0, color: C.navy, fontWeight: 600, fontSize: 14, cursor: 'pointer', textDecoration: 'underline' }}>
+                  + Add more details (optional)
+                </button>
+              )}
+
+              {(!B.shortForm || showMore) && (<>
               {/* Condition opinion */}
               <div style={{ marginTop: 16 }}>
                 <label style={label}>How would you rate the overall condition?</label>
@@ -685,27 +766,7 @@ function Widget({ branding, theme } = {}) {
                 </div>
               </div>
 
-              {/* Ownership / lien */}
-              <div style={{ marginTop: 16 }}>
-                <label style={label}>Do you own it, or is there a loan or lease?</label>
-                <div style={{ display: 'flex', gap: 6 }}>
-                  {[['owned', 'Owned'], ['financed', 'Financed'], ['leased', 'Leased']].map(([v, l]) => (
-                    <button key={v} onClick={() => setOwnership(v)} style={{ flex: 1, padding: '10px 4px', borderRadius: 9, cursor: 'pointer', fontWeight: 600, fontSize: 13, border: `1.5px solid ${ownership === v ? SEL : C.border}`, background: ownership === v ? SELBG : '#fff', color: C.navy }}>{l}</button>
-                  ))}
-                </div>
-              </div>
-              {(ownership === 'financed' || ownership === 'leased') && (
-                <div style={{ display: 'flex', gap: 12, marginTop: 12 }}>
-                  <div style={{ flex: 1.4 }}>
-                    <label style={label}>Lender <span style={{ color: C.textLight, fontWeight: 400 }}>(if known)</span></label>
-                    <input style={input} value={lienHolder} onChange={e => setLienHolder(e.target.value)} placeholder="e.g. TD Auto Finance" />
-                  </div>
-                  <div style={{ flex: 1 }}>
-                    <label style={label}>Balance owing</label>
-                    <input style={input} type="number" value={lienBalance} onChange={e => setLienBalance(e.target.value)} placeholder="$" />
-                  </div>
-                </div>
-              )}
+              {!B.shortForm && ownershipBlock}
 
               {/* Photos */}
               <div style={{ marginTop: 16 }}>
@@ -726,11 +787,16 @@ function Widget({ branding, theme } = {}) {
                 )}
               </div>
 
+              </>)}
+
               <div style={{ display: 'flex', gap: 8, marginTop: 20 }}>
                 <button style={btnGhost} onClick={() => setStep('vehicle')}>Back</button>
-                <button style={btn} onClick={() => { setError(''); setFocusMode(true); setStep('contact') }} disabled={accident === null}>Next</button>
+                <button style={btn} onClick={() => { setError(''); setFocusMode(true); savePartial('contact'); setStep('contact') }} disabled={accident === null || (B.shortForm && !String(odometer).trim())}>Next</button>
               </div>
-              {accident === null && <div style={{ fontSize: 12, color: C.textLight, textAlign: 'center', marginTop: 10 }}>Please answer the accident question to continue.</div>}
+              {B.shortForm && !String(odometer).trim()
+                ? <div style={{ fontSize: 12, color: C.textLight, textAlign: 'center', marginTop: 10 }}>Please enter the kilometres to continue.</div>
+                : accident === null && <div style={{ fontSize: 12, color: C.textLight, textAlign: 'center', marginTop: 10 }}>Please answer the accident question to continue.</div>}
+              {trustLine}
               {errBox}
             </div>
           )}
@@ -744,7 +810,7 @@ function Widget({ branding, theme } = {}) {
               <div style={{ marginTop: 14 }}><label style={label}>Phone</label><input style={input} type="tel" value={phone} onChange={e => setPhone(e.target.value)} placeholder="(416) 555-0123" /></div>
               {/* Honeypot — hidden from humans, bots tend to fill it. Off-screen + aria-hidden + no autocomplete. */}
               <input type="text" name="website" tabIndex={-1} autoComplete="off" aria-hidden="true" value={hp} onChange={e => setHp(e.target.value)} style={{ position: 'absolute', left: '-9999px', width: 1, height: 1, opacity: 0 }} />
-              <div style={{ fontSize: 11, color: C.textLight, marginTop: 8 }}>Email or phone — at least one so we can reach you.</div>
+              <div style={{ fontSize: 11, color: C.textLight, marginTop: 8 }}>Email or phone — at least one so we can reach you. We save what you enter here so we can follow up if you don't finish.</div>
               {/* Consent line, shown only where the host page passes a privacy
                   link (the TradeLane site). The dealer-embedded widget has no
                   policy page of its own, so it renders nothing here. */}
@@ -758,6 +824,7 @@ function Widget({ branding, theme } = {}) {
                 <button style={btnGhost} onClick={() => setStep('details')}>Back</button>
                 <button style={btn} onClick={submit} disabled={submitting}>{submitting ? 'Getting your offer…' : 'Get my offer'}</button>
               </div>
+              {trustLine}
               {errBox}
             </div>
           )}
