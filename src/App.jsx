@@ -228,6 +228,8 @@ const DEFAULT_DEALER = {name:'Your Dealership',logo:null,address:'123 Main Stree
   marketPositionPct:97,   // where the dealer wants to retail vs. market mid (e.g. 97%)
   targetGross:2500,       // base front-end gross target ($)
   avgRecon:1500,          // default recon if none entered on the appraisal ($)
+  defaultCert:0,          // default cert / transport per car ($)
+  defaultPack:0,          // default pack per car ($)
   aboutExcerpt:''};       // short dealership blurb woven into AI descriptions
 
 // ─── API CALLS ────────────────────────────────────────────────────────
@@ -319,6 +321,15 @@ async function fetchModelsFor(year, make) {
   if (!year || !make) return [];
   const key = `${year}|${make}`.toLowerCase();
   if (_nhtsaCache.models[key]) return _nhtsaCache.models[key];
+  // MarketCheck's own names first ("Civic Sedan", not NHTSA's "Civic"): the
+  // price search matches model names exactly, so an NHTSA name can find a
+  // handful of cars where 150 are listed. Learned once per year+make on the
+  // server and kept for good. NHTSA is the fallback.
+  try {
+    const r = await fetch(`${API_BASE}/api/models?year=${encodeURIComponent(year)}&make=${encodeURIComponent(make)}`);
+    const d = r.ok ? await r.json() : null;
+    if (Array.isArray(d?.models) && d.models.length) { _nhtsaCache.models[key] = d.models; return d.models; }
+  } catch { /* fall back to NHTSA */ }
   try {
     const url = `https://vpic.nhtsa.dot.gov/api/vehicles/getmodelsformakeyear/make/${encodeURIComponent(make)}/modelyear/${year}?format=json`;
     const r = await fetch(url);
@@ -329,21 +340,19 @@ async function fetchModelsFor(year, make) {
   } catch { return []; }
 }
 
-// NHTSA can return candidate trims via GetCanadianVehicleSpecifications-style
-// data, but the reliable free path is decodevin trims per model is sparse. We
-// pull trims from the VPIC "GetModelsForMakeYear" + the trim list endpoint.
+// The trims MarketCheck actually lists for this year/make/model, so the picked
+// trim always matches the comp search. The server learns each model once and
+// keeps it for good; "Not sure" stays available in the picker.
 async function fetchTrimsFor(year, make, model) {
   if (!year || !make || !model) return [];
   const key = `${year}|${make}|${model}`.toLowerCase();
   if (_nhtsaCache.trims[key]) return _nhtsaCache.trims[key];
   try {
-    // VPIC doesn't expose a clean trims-by-model endpoint; derive from VinAudit-
-    // independent NHTSA "vehicle types"/series is unreliable. Best free trim
-    // source: NHTSA's "GetCanadianVehicleSpecifications" lacks trims, so we fall
-    // back to an empty list (trim becomes optional text). Kept as a hook so we
-    // can wire a richer source later without touching the UI.
-    _nhtsaCache.trims[key] = [];
-    return [];
+    const r = await fetch(`${API_BASE}/api/trims?year=${encodeURIComponent(year)}&make=${encodeURIComponent(make)}&model=${encodeURIComponent(model)}`);
+    const d = r.ok ? await r.json() : null;
+    const trims = Array.isArray(d?.trims) ? d.trims : [];
+    if (trims.length) _nhtsaCache.trims[key] = trims;
+    return trims;
   } catch { return []; }
 }
 
@@ -436,14 +445,13 @@ async function decodeVIN(vin) {
   // has NeoVIN (confirmed trim) and can list the trims that actually exist in
   // the market, so the picker always offers real, comp-matching values.
   try {
-    const [neoRes, trimRes] = await Promise.allSettled([
-      fetch(`${API_BASE}/api/vin/${V}`).then(r => r.ok ? r.json() : null),
-      out.make && out.model
-        ? fetch(`${API_BASE}/api/trims?year=${encodeURIComponent(out.year||'')}&make=${encodeURIComponent(out.make)}&model=${encodeURIComponent(out.model)}`).then(r => r.ok ? r.json() : null)
-        : Promise.resolve(null),
-    ])
-    const neo = neoRes.status === 'fulfilled' && neoRes.value && neoRes.value.data
-    const list = trimRes.status === 'fulfilled' && trimRes.value && Array.isArray(trimRes.value.trims) ? trimRes.value.trims : []
+    // The server decode comes first because it maps NHTSA's model name to
+    // MarketCheck's ("Civic" → "Civic Sedan"), and the trim list is keyed on
+    // that name.
+    const neoJson = await fetch(`${API_BASE}/api/vin/${V}`).then(r => r.ok ? r.json() : null).catch(() => null)
+    const neo = neoJson && neoJson.data
+    if (neo && neo.model && neo._nhtsaModel) out.model = neo.model
+    const list = out.make && out.model ? await fetchTrimsFor(out.year || '', out.make, out.model) : []
     // Real market trims become the dropdown options (superset of NHTSA's guess).
     if (list.length) {
       const merged = [...list]
@@ -581,9 +589,25 @@ async function fetchMarketData(vin, postal, radius = 250, drivetrain = '', trim 
 // WITHOUT spending another VinAudit lookup — you fetch once per VIN, then slice
 // the cached comp set locally. Active listings only drive pricing; sold/dropped
 // comps are summarized separately (never blended into Low/Mid/High).
-function recomputeFromComps(comps, opts = {}) {
-  const { radiusKm = null, odoFrom = '', odoTo = '' } = opts;
-  if (!Array.isArray(comps) || comps.length === 0) return null;
+// The cars a filter keeps. Shared by the numbers (recomputeFromComps) and the
+// list on the Comparables page, so the two always describe the same set.
+function filterComps(comps, opts = {}) {
+  if (!Array.isArray(comps)) return [];
+  return comps.filter(compPredicate(opts));
+}
+function compPredicate(opts = {}) {
+  const { radiusKm = null, odoFrom = '', odoTo = '', trim = '' } = opts;
+  // "Like mine": keep only listings whose trim matches the subject's. Loose
+  // match (either name contains the other), the same rule CompSet uses to mark
+  // other-trim rows, so "EX" also finds "EX Sedan".
+  const tnorm = t => (t || '').toString().toLowerCase().replace(/[^a-z0-9]+/g, ' ').trim();
+  const subjTrim = tnorm(trim);
+  const trimOk = c => {
+    if (!subjTrim) return true;
+    const ct = tnorm(c.trim);
+    if (!ct) return false;
+    return ct === subjTrim || ct.includes(subjTrim) || subjTrim.includes(ct);
+  };
   const lo = odoFrom !== '' && odoFrom != null ? Number(odoFrom) : null;
   const hi = odoTo !== '' && odoTo != null ? Number(odoTo) : null;
   const inBand = c => {
@@ -591,9 +615,13 @@ function recomputeFromComps(comps, opts = {}) {
     const km = Number(c.mileage);
     if (lo != null && Number.isFinite(km) && km < lo) return false;
     if (hi != null && Number.isFinite(km) && km > hi) return false;
-    return true;
+    return trimOk(c);
   };
-  const filtered = comps.filter(inBand);
+  return inBand;
+}
+function recomputeFromComps(comps, opts = {}) {
+  if (!Array.isArray(comps) || comps.length === 0) return null;
+  const filtered = comps.filter(compPredicate(opts));
   const active = filtered.filter(c => c.status !== 'dropped');
   const sold = filtered.filter(c => c.status === 'dropped');
   const prices = active.map(c => Number(c.price)).filter(p => Number.isFinite(p) && p >= 1000).sort((a, b) => a - b);
@@ -689,7 +717,7 @@ function CompHistoryModal({ vin, onClose }){
   );
 }
 
-function CompSet({ comps, myPrice, myKm, myDays, subjectTrim }) {
+function CompSet({ comps, myPrice, myKm, myDays, subjectTrim, mode }) {
   // When too few same-trim comps exist the search widens to the whole model,
   // and the resulting average spans cars that don't sell for the same money.
   // Marking which comps aren't the subject's trim lets the appraiser weigh that
@@ -706,7 +734,7 @@ function CompSet({ comps, myPrice, myKm, myDays, subjectTrim }) {
   const onHistory = (vin) => setHistoryVin(vin);
   const [sort, setSort] = useState({ key: 'price', dir: 'asc' });
   // Both comp sections collapsed by default so they don't fill the page.
-  const [openSec, setOpenSec] = useState({ listed: true, sold: false });
+  const [openSec, setOpenSec] = useState({ listed: true, sold: mode === 'sold' });
   if (!comps || comps.length === 0) return null;
   const mp = Number(myPrice) || null;
   const sold = comps.filter(c => c.status === 'dropped');
@@ -937,8 +965,8 @@ function CompSet({ comps, myPrice, myKm, myDays, subjectTrim }) {
   return (
     <div>
       {historyVin&&<CompHistoryModal vin={historyVin} onClose={()=>setHistoryVin(null)}/>}
-      {active.length>0&&block('', active, 'listed', true, myRank&&<span style={{fontSize:11,fontFamily:'monospace',color:C.teal,background:C.tealMuted,padding:'2px 10px',borderRadius:12}}>Your price ranks #{myRank} of {active.length+1}</span>, 'listed')}
-      {sold.length>0&&block('Recently Sold · likely', sold, 'sold', false, <span style={{fontSize:10,color:C.textLight}} title="Listing dropped off the market — usually sold, not guaranteed">last 45 days</span>, 'sold')}
+      {mode!=='sold'&&active.length>0&&block('', active, 'listed', true, myRank&&<span style={{fontSize:11,fontFamily:'monospace',color:C.teal,background:C.tealMuted,padding:'2px 10px',borderRadius:12}}>Your price ranks #{myRank} of {active.length+1}</span>, 'listed')}
+      {mode!=='listed'&&sold.length>0&&block('Recently Sold · likely', sold, 'sold', false, <span style={{fontSize:10,color:C.textLight}} title="Listing dropped off the market — usually sold, not guaranteed">last 45 days</span>, 'sold')}
     </div>
   );
 }
@@ -977,29 +1005,28 @@ function ManualVehicleEntry({ data, onSet, postal, onMarket, busy }) {
   const canFetch = data.year && data.make && data.model && postal;
   return (
     <div style={{marginTop:10,padding:'12px',background:C.navyMuted,borderRadius:8,border:`1px dashed ${C.navyBorder}`}}>
-      <div style={{fontSize:11,fontWeight:700,color:C.navy,marginBottom:8,display:'flex',alignItems:'center',gap:6}}><Car size={13}/>No VIN? Select the vehicle</div>
+      <div style={{fontSize:13,fontWeight:700,color:C.navy,marginBottom:10,display:'flex',alignItems:'center',gap:6}}><Car size={14}/>No VIN? Pick the car</div>
       <div style={{display:'grid',gridTemplateColumns:'repeat(2,1fr)',gap:8}}>
         <div>
-          <label style={{display:'block',fontSize:10,fontWeight:600,color:C.textMid,marginBottom:4}}>Year</label>
+          <label style={{display:'block',fontSize:13,fontWeight:600,color:C.textMid,marginBottom:6}}>Year</label>
           <Sel value={data.year} onChange={v=>{onSet({year:v,model:'',series:''});}} options={years} placeholder="Select year"/>
         </div>
         <div>
-          <label style={{display:'block',fontSize:10,fontWeight:600,color:C.textMid,marginBottom:4}}>Make</label>
+          <label style={{display:'block',fontSize:13,fontWeight:600,color:C.textMid,marginBottom:6}}>Make</label>
           <Sel value={data.make} onChange={v=>{onSet({make:v,model:'',series:''});}} options={MANUAL_MAKES} placeholder="Select make"/>
         </div>
         <div>
-          <label style={{display:'block',fontSize:10,fontWeight:600,color:C.textMid,marginBottom:4}}>Model {loadingModels&&<span style={{color:C.textLight}}>loading…</span>}</label>
+          <label style={{display:'block',fontSize:13,fontWeight:600,color:C.textMid,marginBottom:6}}>Model {loadingModels&&<span style={{color:C.textLight}}>loading…</span>}</label>
           <Sel value={data.model} onChange={v=>onSet({model:v,series:''})} options={models} placeholder={!data.year||!data.make?'Pick year & make first':(models.length?'Select model':'No models found')}/>
         </div>
-        <div>
-          <label style={{display:'block',fontSize:10,fontWeight:600,color:C.textMid,marginBottom:4}}>Trim <span style={{color:C.textLight,fontWeight:400}}>(optional)</span></label>
-          <Input value={data.series} onChange={v=>onSet({series:v})} placeholder="e.g. LE, XLT"/>
-        </div>
       </div>
-      <div style={{display:'flex',alignItems:'center',gap:8,marginTop:10}}>
-        <Btn onClick={onMarket} disabled={!canFetch||busy} size="sm"><TrendingUp size={12} style={{animation:busy?'spin 1s linear infinite':undefined}}/>{busy?'Fetching…':'Fetch Market Data'}</Btn>
-        {!postal&&<span style={{fontSize:10,color:C.orange}}>Set dealer postal in Settings first</span>}
-        {!data.model&&data.year&&data.make&&<span style={{fontSize:10,color:C.textLight}}>Pick a model to continue</span>}
+      {/* No trim box and no Fetch button. Once the model is picked the page
+          asks for km and offers the trims as taps, and the listings load by
+          themselves. */}
+      <div style={{fontSize:13,color:!postal?C.orange:C.textLight,marginTop:10,lineHeight:1.5}}>
+        {!postal?'Set your postal code in Settings so we know which market to search.'
+          :!(data.year&&data.make)?'Pick the year and make, then the model.'
+          :!data.model?'Pick a model to continue.':''}
       </div>
     </div>
   );
@@ -1068,6 +1095,55 @@ function TrimField({value,onChange,options}){
     </select>
   );
 }
+
+// Trim as a row of taps. "Not sure" is a real answer: it prices the car
+// against the whole model instead of forcing a guess. "Other" drops to typing.
+function TrimChips({value,options,unsure,loading,onPick,onUnsure}){
+  const opts = Array.isArray(options) ? options : [];
+  const [typing,setTyping] = useState(false);
+  const lc = s => (s||'').toLowerCase();
+  const inList = opts.some(o=>lc(o)===lc(value));
+  const chip = active => ({minHeight:44,padding:'0 14px',borderRadius:22,border:`1px solid ${active?C.navy:C.borderStr}`,background:active?C.navy:'#fff',color:active?'#fff':C.textDark,fontSize:14,fontWeight:active?700:500,cursor:'pointer',fontFamily:'inherit'});
+  const showInput = !opts.length || typing || (value && !inList);
+  return (
+    <div>
+      <div style={{fontSize:13,fontWeight:600,color:!value&&!unsure&&opts.length>1?C.orange:C.textMid,marginBottom:6}}>
+        Trim{!value&&!unsure&&opts.length>1&&' · pick one'}
+      </div>
+      {loading&&!opts.length?(
+        <div style={{fontSize:13,color:C.textLight,padding:'10px 0'}}>Loading trims…</div>
+      ):showInput?(
+        <div style={{display:'flex',gap:8,alignItems:'center'}}>
+          <div style={{flex:1,minWidth:0}}><Input value={value} onChange={onPick} placeholder="Type the trim, e.g. LX"/></div>
+          {opts.length>0&&<button type="button" onClick={()=>{setTyping(false);onPick('');}} style={chip(false)}>List</button>}
+        </div>
+      ):(
+        <div style={{display:'flex',flexWrap:'wrap',gap:8}}>
+          {opts.map(o=><button key={o} type="button" onClick={()=>onPick(o)} style={chip(lc(o)===lc(value))}>{o}</button>)}
+          <button type="button" onClick={onUnsure} style={chip(!!unsure&&!value)}>Not sure</button>
+          <button type="button" onClick={()=>setTyping(true)} style={{...chip(false),color:C.textMid}}>Other</button>
+        </div>
+      )}
+    </div>
+  );
+}
+
+// Bottom sheet for a short choice (offer length, why it was lost, confirm a buy).
+function ChoiceSheet({title,note,children,onClose}){
+  return (
+    <div onClick={onClose} style={{position:'fixed',inset:0,background:'rgba(0,0,0,0.35)',zIndex:400,display:'flex',alignItems:'flex-end',justifyContent:'center'}}>
+      <div onClick={e=>e.stopPropagation()} role="dialog" aria-label={title}
+        style={{background:'#fff',width:'100%',maxWidth:480,borderRadius:'16px 16px 0 0',padding:'18px 16px calc(18px + env(safe-area-inset-bottom))',boxShadow:'0 -8px 28px rgba(0,0,0,0.18)'}}>
+        <div style={{fontSize:17,fontWeight:700,color:C.navy,marginBottom:note?4:12}}>{title}</div>
+        {note&&<div style={{fontSize:13,color:C.textMid,lineHeight:1.5,marginBottom:12}}>{note}</div>}
+        <div style={{display:'flex',flexDirection:'column',gap:8}}>{children}</div>
+        <button type="button" onClick={onClose}
+          style={{marginTop:10,width:'100%',minHeight:44,background:'none',border:'none',fontSize:15,color:C.textMid,cursor:'pointer',fontFamily:'inherit'}}>Cancel</button>
+      </div>
+    </div>
+  );
+}
+const sheetBtn = (primary) => ({width:'100%',minHeight:48,borderRadius:10,border:primary?'none':`1px solid ${C.borderStr}`,background:primary?C.navy:'#fff',color:primary?'#fff':C.textDark,fontSize:15,fontWeight:600,cursor:'pointer',fontFamily:'inherit',textAlign:'center'});
 
 function Field({label,children,half,third}) {
   return <div style={{flex:third?'0 0 calc(33.3% - 8px)':half?'0 0 calc(50% - 6px)':'1 1 100%',minWidth:0}}><label style={{display:'block',fontSize:11,fontWeight:600,color:C.textMid,marginBottom:5}}>{label}</label>{children}</div>;
@@ -1550,6 +1626,14 @@ function DealerSettings({dealer,onSave,showToast}) {
             <div style={{flex:1,minWidth:180}}>
               <Field label="Average Recon ($)"><Input value={d.avgRecon??1500} onChange={v=>set('avgRecon',v)} type="number"/></Field>
               <div style={{fontSize:10.5,color:C.textLight,marginTop:3,lineHeight:1.4}}>Used when no recon is entered on an appraisal. Auto-bumps for luxury makes.</div>
+            </div>
+            <div style={{flex:1,minWidth:180}}>
+              <Field label="Default Cert / Transport ($)"><Input value={d.defaultCert??0} onChange={v=>set('defaultCert',v)} type="number"/></Field>
+              <div style={{fontSize:10.5,color:C.textLight,marginTop:3,lineHeight:1.4}}>Used on an appraisal until you enter a cert or transport cost for that car.</div>
+            </div>
+            <div style={{flex:1,minWidth:180}}>
+              <Field label="Default Pack ($)"><Input value={d.defaultPack??0} onChange={v=>set('defaultPack',v)} type="number"/></Field>
+              <div style={{fontSize:10.5,color:C.textLight,marginTop:3,lineHeight:1.4}}>Used on an appraisal until you enter a pack for that car.</div>
             </div>
           </div>
           <div style={{marginTop:12,padding:'10px 12px',background:C.tealMuted,borderRadius:6,border:`1px solid ${C.teal}`,fontSize:11,color:C.textMid,lineHeight:1.5}}>
@@ -2124,8 +2208,8 @@ function VehicleSummary({data,onEdit}){
                 </div>
                 {data.odometer&&<div style={{fontSize:14,color:C.textDark,marginTop:2}}>{Number(data.odometer).toLocaleString('en-CA')} km</div>}
               </div>
-              <button onClick={onEdit} style={{background:'none',border:'none',padding:0,fontSize:12,color:C.textMid,cursor:'pointer',flexShrink:0,fontFamily:'inherit'}}>
-                Edit
+              <button onClick={onEdit} style={{background:'none',border:'none',padding:'10px 0 10px 10px',margin:'-10px 0',fontSize:13,color:C.textMid,cursor:'pointer',flexShrink:0,fontFamily:'inherit'}}>
+                Edit details
               </button>
             </div>
             <div style={{fontSize:12.5,color:C.textLight,lineHeight:1.5,marginTop:5}}>
@@ -2167,9 +2251,14 @@ function AppraisalForm({initial,onSave,onBack,showToast,onConvert,onFinalize,onU
   const [cl,setCl]=useState(false);
   const [dupMatch,setDupMatch]=useState(null);   // existing active appraisal/inventory for this VIN
   const locked=!!a.finalizedAt;
-  const [vehExpanded,setVehExpanded]=useState(!initial?.year);
+  // The car's 11 detail fields stay folded away; km and trim are the only
+  // things the appraiser is asked for on the main screen.
+  const [vehExpanded,setVehExpanded]=useState(false);
   const [vinCopied,setVinCopied]=useState(false);
   const [sub,setSub]=useState(null);   // null = hub; otherwise the open page
+  const [sheet,setSheet]=useState(null); // 'offer' | 'lost' | 'bought' | null
+  const [trimsLoading,setTrimsLoading]=useState(false);
+  const [compTab,setCompTab]=useState('listed'); // Comparables: 'listed' | 'sold'
   useEffect(()=>{ window.scrollTo(0,0); },[sub]);
   const [filtersOpen,setFiltersOpen]=useState(false);
   const [showVINScanner,setShowVINScanner]=useState(false);
@@ -2180,7 +2269,16 @@ function AppraisalForm({initial,onSave,onBack,showToast,onConvert,onFinalize,onU
 
   const set=(f,v)=>{ if(locked){showToast('Appraisal is finalized — unlock to edit','warning');return;} setA(p=>{const next={...p,[f]:v,updatedAt:new Date().toISOString()};aRef.current=next;setIsDirty(true);return next;}); };
   const pg=pct(a.appraisedValue,a.marketMid);
-  const projGross=a.appraisedValue&&a.marketMid?Math.round(Number(a.marketMid)-Number(a.appraisedValue)-Number(a.reconCost||0)):null;
+  // One gross figure, and it counts every cost. Recon, cert and pack fall back
+  // to the defaults in Settings until the appraiser enters a figure for this
+  // car, so the number on the main screen is never quietly missing a cost.
+  const dealerCfg=(onGetDealer?onGetDealer():null)||DEFAULT_DEALER;
+  const costOr=(v,d)=>(v===''||v==null)?(Number(d)||0):(Number(v)||0);
+  const effRecon=costOr(a.reconCost,dealerCfg.avgRecon??1500);
+  const effCert=costOr(a.certCost,dealerCfg.defaultCert??0);
+  const effPack=costOr(a.pack,dealerCfg.defaultPack??0);
+  const projGross=a.appraisedValue&&a.marketMid?Math.round(Number(a.marketMid)-Number(a.appraisedValue)-effRecon-effCert-effPack):null;
+  const money0=n=>Number(n)?fmt(n):'$0';
 
   // Auto-save when VIN + odometer present
   useEffect(()=>{
@@ -2393,8 +2491,15 @@ function AppraisalForm({initial,onSave,onBack,showToast,onConvert,onFinalize,onU
     // Only a wrong-shape payload triggers a fetch. No comps at all means the
     // appraiser hasn't pressed Refresh yet — that is their call to make, not
     // something the page does on their behalf.
-    if(!staleShape) return;
-    if(!hasComps) return;
+    // Two cases fetch on their own. A wrong-shape payload (a correctness
+    // repair), and the FIRST load for an appraisal that has never had comps.
+    // The second replaced the Fetch button: once the car and its km are known
+    // the listings load by themselves, once. The appraisal records that it
+    // tried, so reopening it, or a search that found nothing, never spends
+    // another call. After that it's the Refresh button, as before.
+    const firstLoad = !hasComps && !a._autoMarketTried;
+    if(!staleShape && !firstLoad) return;
+    if(staleShape && !hasComps) return;
     if(autoFetchedRef.current) return;
     if(!a.make) return;                 // wait until decode has populated the vehicle
     // Odometer is not optional: pricing a car without knowing its kilometres
@@ -2402,16 +2507,55 @@ function AppraisalForm({initial,onSave,onBack,showToast,onConvert,onFinalize,onU
     if(!Number(a.odometer)) return;
     const dealer=onGetDealer?onGetDealer():null;
     if(!((a.postal||'').trim()||dealer?.postal)) return;
-    autoFetchedRef.current=true;
-    fetchMkt();
+    // Debounced, so typing "84500" into km is one search, not five.
+    const t=setTimeout(()=>{
+      if(autoFetchedRef.current) return;
+      autoFetchedRef.current=true;
+      if(firstLoad){
+        const n={...aRef.current,_autoMarketTried:new Date().toISOString()};
+        aRef.current=n; setA(n); setIsDirty(true);
+      }
+      fetchMkt();
+    },1200);
+    return()=>clearTimeout(t);
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  },[a.vin,a.make,a.odometer]);
+  },[a.vin,a.year,a.make,a.model,a.odometer]);
+
+  // Trims for a car picked by hand (no VIN). A decoded VIN brings its own
+  // candidate list, which is more exact, so this only fills an empty list. The
+  // server caches each model's trims, so this is free after the first time
+  // anyone looks that model up.
+  const trimFetchRef=useRef('');
+  useEffect(()=>{
+    if(locked) return;
+    if(!(a.year&&a.make&&a.model)) return;
+    if(Array.isArray(a.trimOptions)&&a.trimOptions.length) return;
+    const key=`${a.year}|${a.make}|${a.model}`;
+    if(trimFetchRef.current===key) return;
+    trimFetchRef.current=key;
+    let cancelled=false;
+    setTrimsLoading(true);
+    fetchTrimsFor(a.year,a.make,a.model)
+      .then(list=>{
+        if(cancelled||!Array.isArray(list)||!list.length) return;
+        setA(p=>{const n={...p,trimOptions:list};aRef.current=n;return n;});
+      })
+      .catch(()=>{})
+      .finally(()=>{ if(!cancelled) setTrimsLoading(false); });
+    return()=>{cancelled=true;};
+  },[a.year,a.make,a.model,locked]);
   // Recompute market numbers from CACHED comps when criteria change — no API call.
+  function compOptsFor(x){
+    return {radiusKm:x._radius?Number(x._radius):null,odoFrom:x.odoFrom,odoTo:x.odoTo,trim:x._likeMine?(x.series||''):''};
+  }
   function recompute(partial){
     const next={...aRef.current,...partial};
     const comps=next._comps;
     if(!comps||comps.length===0){ setA(p=>{const n={...p,...partial,updatedAt:new Date().toISOString()};aRef.current=n;setIsDirty(true);return n;}); return; }
-    const r=recomputeFromComps(comps,{radiusKm:next._radius?Number(next._radius):null,odoFrom:next.odoFrom,odoTo:next.odoTo});
+    const r=recomputeFromComps(comps,compOptsFor(next));
+    // A filter that leaves no priced listings would keep the old numbers on
+    // screen under a filter they don't describe. Say so and don't apply it.
+    if(!r||!r.found){ showToast('No listings left with that filter, so it was not applied','info'); return; }
     setA(p=>{
       const n={...p,...partial,updatedAt:new Date().toISOString()};
       if(r&&r.found){n.marketLow=r.marketLow;n.marketMid=r.marketMid;n.marketHigh=r.marketHigh;n.marketAvgPrice=r.marketAvgPrice;n.activeComps=r.activeComps;n.marketDaySupply=r.marketDaySupply;n.medianDaysListed=r.medianDaysListed;n._medianCompMileage=r.medianCompMileage;n._soldStats=r.soldStats;}
@@ -2451,8 +2595,58 @@ function AppraisalForm({initial,onSave,onBack,showToast,onConvert,onFinalize,onU
     onFinalize&&onFinalize(aRef.current);
   }
 
+  // ── Bottom bar: Make offer / Bought / Lost ──────────────────────
+  // These replace the status dropdown and the ⋯ menu. Each one moves the
+  // appraisal to where it's going in one step, and the status follows.
+  function patchNow(obj){
+    const n={...aRef.current,...obj,updatedAt:new Date().toISOString()};
+    aRef.current=n; setA(n); setIsDirty(true);
+    return n;
+  }
+  function ymdIn(days){
+    const d=new Date(); d.setDate(d.getDate()+days);
+    return `${d.getFullYear()}-${String(d.getMonth()+1).padStart(2,'0')}-${String(d.getDate()).padStart(2,'0')}`;
+  }
+  // Make offer: record how long it's good for, mark it, print the sheet.
+  function makeOffer(days){
+    setSheet(null);
+    patchNow({status:'offer_made',offerExpiry:ymdIn(days)});
+    printConsumerOffer();
+  }
+  function markLost(reason){
+    setSheet(null);
+    patchNow({status:'lost',lostReason:reason});
+    forceSave();
+  }
+  function reopen(){
+    patchNow({status:'in_progress',lostReason:''});
+  }
+  // Bought: lock it (when this user may finalize) and move it to inventory in
+  // one go. Built as one object because finalize and convert each save the
+  // appraisal, and two saves in a row would let the second undo the first.
+  function doBought(){
+    setSheet(null);
+    const src=aRef.current;
+    const now=new Date().toISOString();
+    const lockIt=can('finalize')&&!src.finalizedAt;
+    const next=lockIt?withLog({...src,finalizedAt:now,finalizedBy:user,updatedAt:now},[logEvent('Finalized','Appraisal locked',user)]):src;
+    if(lockIt) logCalibration(next);
+    aRef.current=next;
+    onConvert&&onConvert(next);
+  }
+  function askBought(){
+    const src=aRef.current;
+    if(!Number(src.appraisedValue)){showToast('Enter what you paid in Your offer first','warning');return;}
+    if(!(src.vin&&src.vin.length===17)||!src.year){showToast('Add the VIN before marking it bought','warning');return;}
+    setSheet('bought');
+  }
+  function askOffer(){
+    if(!Number(aRef.current.appraisedValue)){showToast('Enter your offer first','warning');return;}
+    setSheet('offer');
+  }
+
   return (
-    <div>
+    <div className="appraisal-page">
       {showVINScanner&&<VINScanner onVINDetected={v=>{set('vin',v);setVehExpanded(true);}} onClose={()=>setShowVINScanner(false)}/>}
       {/* Header — one line. Back is a bare arrow, the vehicle is named once
           (the VIN lives in its own field below, not repeated here), and every
@@ -2481,22 +2675,19 @@ function AppraisalForm({initial,onSave,onBack,showToast,onConvert,onFinalize,onU
           </div>}
         </div>
         {locked&&<ShieldCheck size={16} color={C.purple} title="Finalized" style={{flexShrink:0}}/>}
-        <select value={a.status} disabled={locked} onChange={e=>set('status',e.target.value)}
-          style={{padding:'6px 8px',border:'none',background:'none',fontSize:12,fontFamily:'inherit',color:C.textMid,cursor:locked?'not-allowed':'pointer',flexShrink:0,textAlign:'right'}}>
-          {Object.entries(AS).map(([k,v])=><option key={k} value={k}>{v.label}</option>)}
-        </select>
-        <ActionMenu items={[
-          ...(locked?[]:[{label:'Share',icon:Share2,onClick:async()=>{
-            const r=await shareVehicle(aRef.current,null)
-            if(r.copied) showToast('Copied to clipboard','success')
-            else if(r.success) showToast('Shared','success')
-          },show:!!(a.year&&a.make)}]),
-          {label:'Copy VIN',icon:Copy,onClick:()=>{navigator.clipboard?.writeText(a.vin);showToast('VIN copied','success')},show:!!a.vin},
-          {label:'Consumer offer',icon:Printer,onClick:printConsumerOffer,show:!!a.appraisedValue},
-          {label:'Move to inventory',icon:CheckCircle,onClick:()=>onConvert(aRef.current),show:a.status!=='purchased'&&!!a.vin&&!!a.year},
-          {label:'Finalize',icon:ShieldCheck,onClick:doFinalize,show:!locked&&can('finalize')&&!!a.vin&&!!a.year&&!!a.appraisedValue},
-          {label:'Unlock',icon:Edit3,onClick:()=>onUnlock&&onUnlock(aRef.current),show:locked},
-        ].filter(x=>x.show!==false)}/>
+        {/* Status is shown, not picked: the bottom bar's Make offer, Bought and
+            Lost set it. Share is the one action left up here. */}
+        {AS[a.status]&&<span style={{fontSize:13,fontWeight:600,color:AS[a.status].color,flexShrink:0}}>{AS[a.status].label}</span>}
+        {!locked&&!!(a.year&&a.make)&&(
+          <button onClick={async()=>{
+            const r=await shareVehicle(aRef.current,null);
+            if(r.copied) showToast('Copied to clipboard','success');
+            else if(r.success) showToast('Shared','success');
+          }} aria-label="Share" title="Share"
+            style={{background:'none',border:'none',padding:10,margin:'-10px -6px -10px 0',color:C.textMid,cursor:'pointer',display:'flex',flexShrink:0}}>
+            <Share2 size={18}/>
+          </button>
+        )}
       </div>
       {locked&&(
         <div style={{fontSize:11,color:C.textLight,margin:'-6px 0 12px 32px'}}>
@@ -2530,7 +2721,7 @@ function AppraisalForm({initial,onSave,onBack,showToast,onConvert,onFinalize,onU
           didn't want to reach the one you did. */}
       {sub&&(
         <div style={{fontSize:20,fontWeight:700,color:C.navy,letterSpacing:-0.3,marginBottom:16}}>
-          {{market:'Comparables',condition:'Condition',history:'History report',customer:'Customer',notes:'Notes',log:'Activity'}[sub]}
+          {{market:'Comparables',condition:'Condition',history:'History report',customer:'Customer and loan',notes:'Notes',costs:'Costs and notes',log:'Activity'}[sub]}
         </div>
       )}
 
@@ -2570,11 +2761,26 @@ function AppraisalForm({initial,onSave,onBack,showToast,onConvert,onFinalize,onU
           <>
             {/* Summary or expand */}
             <VehicleSummary data={a} onEdit={()=>setVehExpanded(p=>!p)}/>
+            {/* The two things only the appraiser can supply. Everything else
+                comes from the VIN or the pick list. */}
+            <div style={{display:'flex',flexDirection:'column',gap:12,marginTop:4,marginBottom:4}}>
+              <div style={{maxWidth:220}}>
+                <div style={{fontSize:13,fontWeight:600,color:!a.odometer&&a.make?C.orange:C.textMid,marginBottom:6}}>
+                  km{!a.odometer&&a.make&&' · enter to price'}
+                </div>
+                <Input value={a.odometer} onChange={v=>set('odometer',v)} type="number" placeholder="e.g. 84500"
+                  autoFocus={!a.odometer&&!!a.make}
+                  style={!a.odometer&&a.make?{borderColor:C.orange,boxShadow:`0 0 0 3px ${C.orange}22`}:undefined}/>
+              </div>
+              <TrimChips value={a.series} options={a.trimOptions} unsure={!!a.trimUnsure} loading={trimsLoading}
+                onPick={v=>{set('series',v);if(a.trimUnsure)set('trimUnsure',false);}}
+                onUnsure={()=>{set('series','');set('trimUnsure',true);}}/>
+            </div>
             {/* Expandable details */}
             {vehExpanded&&(
           <div style={{marginTop:10,paddingTop:10,borderTop:`1px solid ${C.navyBorder}`}}>
             <div style={{display:'grid',gridTemplateColumns:'repeat(3,1fr)',gap:8,marginBottom:8}}>
-              {[{f:'year',l:'Year',ph:''},{f:'make',l:'Make',ph:''},{f:'model',l:'Model',ph:''},{f:'series',l:'Trim',ph:''},{f:'bodyType',l:'Body',ph:''},{f:'engine',l:'Engine',ph:''},{f:'odometer',l:'km',ph:'',t:'number'},{f:'extColour',l:'Ext. Colour',ph:''},{f:'intColour',l:'Int. Colour',ph:''}].map(x=>(
+              {[{f:'year',l:'Year',ph:''},{f:'make',l:'Make',ph:''},{f:'model',l:'Model',ph:''},{f:'bodyType',l:'Body',ph:''},{f:'engine',l:'Engine',ph:''},{f:'extColour',l:'Ext. Colour',ph:''},{f:'intColour',l:'Int. Colour',ph:''}].map(x=>(
                 <div key={x.f} style={{minWidth:0}}>
                   {/* Odometer is the one field the appraiser must supply — the
                       VIN decodes itself and the valuation can't run without km,
@@ -2616,16 +2822,6 @@ function AppraisalForm({initial,onSave,onBack,showToast,onConvert,onFinalize,onU
         )}
         {/* Photos — combined into vehicle section */}
         <div style={{marginTop:12,paddingTop:12,borderTop:`1px solid ${C.navyBorder}`}}>
-          {/* Notes sit with the car — recon items and condition observations are
-              things you write while looking at it. */}
-          <button onClick={()=>{setSub('notes');window.scrollTo(0,0);}}
-            style={{width:'100%',display:'flex',alignItems:'center',gap:10,padding:'12px 2px',marginBottom:4,background:'none',border:'none',cursor:'pointer',fontFamily:'inherit',textAlign:'left'}}>
-            <span style={{fontSize:13,color:C.textDark,fontWeight:600}}>Notes</span>
-            <span style={{fontSize:12.5,color:C.textLight,marginLeft:'auto',whiteSpace:'nowrap',overflow:'hidden',textOverflow:'ellipsis',minWidth:0}}>
-              {a.notes?`${a.notes.slice(0,26)}${a.notes.length>26?'…':''}`:'None'}
-            </span>
-            <ChevronRight size={15} color={C.textLight} style={{flexShrink:0}}/>
-          </button>
 
           {/* One + rather than two large buttons. On a phone the camera option
               appears; on desktop it's a file picker. */}
@@ -2732,78 +2928,73 @@ function AppraisalForm({initial,onSave,onBack,showToast,onConvert,onFinalize,onU
         </button>
       )}
 
-      <Sec title="Offer & Pricing" icon={DollarSign} accent hidden={!!sub}>
-        <div style={{display:'grid',gridTemplateColumns:'repeat(auto-fit,minmax(135px,1fr))',gap:10,marginBottom:12,alignItems:'start'}}>
-          <div style={{minWidth:0}}><label style={{display:'block',fontSize:11,fontWeight:600,color:C.textMid,marginBottom:5}}>Recon Cost ($)</label><Input value={a.reconCost} onChange={v=>set('reconCost',v)} type="number" /></div>
-          <div style={{minWidth:0}}><label style={{display:'block',fontSize:11,fontWeight:600,color:C.textMid,marginBottom:5}}>Cert / Transport ($)</label><Input value={a.certCost||''} onChange={v=>set('certCost',v)} type="number" /></div>
-          <div style={{minWidth:0}}><label style={{display:'block',fontSize:11,fontWeight:600,color:C.textMid,marginBottom:5}}>Pack ($)</label><Input value={a.pack||''} onChange={v=>set('pack',v)} type="number" /></div>
-          <div style={{minWidth:0,gridColumn:'1 / -1'}}><label style={{display:'block',fontSize:11,fontWeight:600,color:C.textMid,marginBottom:5}}>Offer Valid Until</label><Input value={a.offerExpiry||''} onChange={v=>set('offerExpiry',v)} type="date" style={{width:'100%',minWidth:0,boxSizing:'border-box',maxWidth:'100%'}}/></div>
-          <div style={{minWidth:0}}><label style={{display:'block',fontSize:11,fontWeight:600,color:C.textMid,marginBottom:5}}>Gross Override ($)</label><Input value={a.targetGrossOverride||''} onChange={v=>set('targetGrossOverride',v)} type="number" placeholder="optional"/></div>
-          <div style={{minWidth:0}}><label style={{display:'block',fontSize:11,fontWeight:600,color:C.teal,marginBottom:5}}>Your Offer ($)</label><Input value={a.appraisedValue} onChange={v=>set('appraisedValue',v)} type="number" placeholder="Enter offer" style={{fontSize:15,fontWeight:700}}/></div>
-        </div>
-        {a.targetGrossOverride&&<div style={{fontSize:9,color:C.textLight,marginTop:-6,marginBottom:10,lineHeight:1.3}}>Override the gross for this car. Pricier units usually warrant more — unless they turn fast (e.g. Toyota/Lexus).</div>}
-        {a.offerExpiry&&<div style={{fontSize:9,color:C.textLight,marginTop:-6,marginBottom:10}}>Offer expires {fmtDate(a.offerExpiry)}</div>}
-        {/* Suggested Buy — appears once market data is loaded, before/after the
-            user enters their own offer. Always a suggestion; user decides. */}
-        {a.marketMid&&(()=>{
-          const dealer=onGetDealer?onGetDealer():DEFAULT_DEALER;
-          const sb=computeSuggestedBuy({...a,comps:a._comps},dealer);
-          if(!sb) return null;
-          const confColor=sb.confidence==='High'?C.green:sb.confidence==='Medium'?C.navy:C.orange;
-          formulaBuyRef.current=sb.suggested;
-          const aiSecond=a._ai?.buy?(()=>{
+      {/* The money, in three figures: what the formula says to buy at, what
+          you're offering, and what that leaves after every cost. Everything
+          else that used to sit here (recon, cert, pack, valid-until, gross
+          override, all-in cost, cost to market, suggested retail) is on the
+          Costs and notes page, one tap away. */}
+      <Sec title="Offer" icon={DollarSign} accent hidden={!!sub}>
+        {(()=>{
+          const sb=a.marketMid?computeSuggestedBuy({...a,comps:a._comps},dealerCfg):null;
+          if(sb) formulaBuyRef.current=sb.suggested;
+          // The second opinion only earns space when it disagrees.
+          const aiSecond=sb&&a._ai?.buy?(()=>{
             const gap=Math.round(((a._ai.buy-sb.suggested)/sb.suggested)*100);
             return {buy:a._ai.buy,gap,disagrees:Math.abs(gap)>=8};
           })():null;
-          // The two numbers sit together, at the same weight, because they
-          // answer the same question by different methods — separating them
-          // made the second one look like trivia.
-          return(
-            <div style={{marginBottom:14,maxWidth:520}}>
-              <div style={{display:'flex',gap:0,alignItems:'stretch',border:`1px solid ${C.border}`,borderRadius:10,overflow:'hidden'}}>
-                <div style={{flex:1,padding:'12px 14px',minWidth:0}}>
-                  <div style={{fontSize:10.5,fontWeight:700,color:C.textLight,letterSpacing:0.4,marginBottom:4}}>SUGGESTED BUY</div>
-                  <div style={{fontSize:24,fontWeight:800,color:C.navy,letterSpacing:-0.5,lineHeight:1.1}}>{fmt(sb.suggested)}</div>
-                  <div style={{fontSize:10.5,color:confColor,marginTop:3}}>{sb.confidence.toLowerCase()} confidence · formula</div>
+          const confColor=sb?(sb.confidence==='High'?C.green:sb.confidence==='Medium'?C.navy:C.orange):C.textLight;
+          const lbl={fontSize:13,fontWeight:700,color:C.textLight,marginBottom:6};
+          const big={fontSize:24,fontWeight:800,color:C.navy,letterSpacing:-0.5,lineHeight:1.15};
+          return (
+            <div>
+              <div style={{display:'grid',gridTemplateColumns:'repeat(auto-fit,minmax(100px,1fr))',gap:12,marginBottom:12,alignItems:'start'}}>
+                <div style={{minWidth:0}}>
+                  <div style={lbl}>Buy at</div>
+                  <div style={big}>{sb?fmt(sb.suggested):'—'}</div>
+                  <div style={{fontSize:13,color:confColor,marginTop:4}}>
+                    {sb?`${sb.confidence.toLowerCase()} confidence`:(ml?'Loading market…':'Needs comparables')}
+                  </div>
                 </div>
-                {aiSecond&&(
-                  <div style={{flex:1,padding:'12px 14px',minWidth:0,borderLeft:`1px solid ${C.border}`,background:aiSecond.disagrees?C.orangeBg:'transparent'}}>
-                    <div style={{fontSize:10.5,fontWeight:700,color:C.textLight,letterSpacing:0.4,marginBottom:4}}>SECOND OPINION</div>
-                    <div style={{fontSize:24,fontWeight:800,color:aiSecond.disagrees?C.orange:C.navy,letterSpacing:-0.5,lineHeight:1.1}}>{fmt(aiSecond.buy)}</div>
-                    <div style={{fontSize:10.5,color:aiSecond.disagrees?C.orange:C.textLight,marginTop:3}}>
-                      {aiSecond.gap>0?'+':''}{aiSecond.gap}% · Claude on the comps
-                    </div>
-                  </div>
-                )}
-                {aiBusy&&!aiSecond&&(
-                  <div style={{flex:1,padding:'12px 14px',borderLeft:`1px solid ${C.border}`,display:'flex',alignItems:'center'}}>
-                    <span style={{fontSize:11,color:C.textLight}}>Second opinion…</span>
-                  </div>
-                )}
+                <div style={{minWidth:0}}>
+                  <div style={{...lbl,color:C.teal}}>Your offer</div>
+                  <Input value={a.appraisedValue} onChange={v=>set('appraisedValue',v)} type="number" placeholder="Enter offer" style={{fontSize:18,fontWeight:700}}/>
+                </div>
+                <div style={{minWidth:0}}>
+                  <div style={lbl}>Est. gross</div>
+                  <div style={{...big,color:projGross==null?C.textLight:projGross<0?C.red:C.green}}>{projGross!=null?fmt(projGross):'—'}</div>
+                  <div style={{fontSize:13,color:C.textLight,marginTop:4}}>after recon, cert and pack</div>
+                </div>
               </div>
-
               {aiSecond?.disagrees&&(
-                <div style={{fontSize:12,color:C.orange,marginTop:8,lineHeight:1.5}}>
-                  The two methods disagree by {Math.abs(aiSecond.gap)}% — worth a look before you offer.
+                <div style={{fontSize:13,color:C.orange,marginBottom:10,lineHeight:1.5}}>
+                  A second opinion says {fmt(aiSecond.buy)}, {Math.abs(aiSecond.gap)}% {aiSecond.gap>0?'higher':'lower'}. Worth a look before you offer.
                 </div>
               )}
-
-              <div style={{display:'flex',gap:14,alignItems:'center',marginTop:10,flexWrap:'wrap'}}>
-                {(!a.appraisedValue)&&<button onClick={()=>set('appraisedValue',String(sb.suggested))} style={{background:C.navy,color:'#fff',border:'none',borderRadius:7,padding:'9px 16px',fontSize:12.5,fontWeight:700,cursor:'pointer',fontFamily:'inherit'}}>Use {fmt(sb.suggested)}</button>}
-                <button onClick={()=>setWhyOpen(o=>!o)} style={{background:'none',border:'none',padding:0,fontSize:12,color:C.textMid,cursor:'pointer',fontFamily:'inherit'}}>{whyOpen?'Hide reasoning':'Why these numbers'}</button>
-              </div>
-
-              {whyOpen&&(
-                <div style={{marginTop:10,paddingTop:10,borderTop:`1px solid ${C.border}`,display:'flex',flexDirection:'column',gap:8}}>
+              {sb&&(
+                <div style={{display:'flex',gap:16,alignItems:'center',flexWrap:'wrap',marginBottom:6}}>
+                  {!a.appraisedValue&&!locked&&(
+                    <button onClick={()=>set('appraisedValue',String(sb.suggested))}
+                      style={{background:C.navy,color:'#fff',border:'none',borderRadius:8,padding:'0 16px',minHeight:44,fontSize:14,fontWeight:700,cursor:'pointer',fontFamily:'inherit'}}>
+                      Use {fmt(sb.suggested)}
+                    </button>
+                  )}
+                  <button onClick={()=>setWhyOpen(o=>!o)}
+                    style={{background:'none',border:'none',padding:'12px 0',fontSize:13,color:C.textMid,cursor:'pointer',fontFamily:'inherit'}}>
+                    {whyOpen?'Hide reasoning':'Why this number'}
+                  </button>
+                </div>
+              )}
+              {whyOpen&&sb&&(
+                <div style={{marginTop:4,marginBottom:8,paddingTop:10,borderTop:`1px solid ${C.border}`,display:'flex',flexDirection:'column',gap:8}}>
                   <div>
-                    <div style={{fontSize:10.5,fontWeight:700,color:C.textLight,letterSpacing:0.4,marginBottom:4}}>FORMULA</div>
-                    {sb.reasons.map((r,i)=><div key={i} style={{fontSize:12,color:C.textMid,lineHeight:1.5}}>{r}</div>)}
+                    <div style={{fontSize:13,fontWeight:700,color:C.textLight,marginBottom:4}}>Formula</div>
+                    {sb.reasons.map((r,i)=><div key={i} style={{fontSize:13,color:C.textMid,lineHeight:1.5}}>{r}</div>)}
                   </div>
                   {a._ai&&(
                     <div>
-                      <div style={{fontSize:10.5,fontWeight:700,color:C.textLight,letterSpacing:0.4,marginBottom:4}}>CLAUDE</div>
-                      <div style={{fontSize:12,color:C.textMid,lineHeight:1.5}}>{a._ai.reasoning}</div>
-                      <div style={{fontSize:11,color:C.textLight,marginTop:4}}>
+                      <div style={{fontSize:13,fontWeight:700,color:C.textLight,marginBottom:4}}>Second opinion · {fmt(a._ai.buy)}</div>
+                      <div style={{fontSize:13,color:C.textMid,lineHeight:1.5}}>{a._ai.reasoning}</div>
+                      <div style={{fontSize:13,color:C.textLight,marginTop:4}}>
                         Retail read {fmt(a._ai.retail)} · {a._ai.compsUsed} comps
                         {a._ai.outOfBand&&<span style={{color:C.red}}> · outside the listing range</span>}
                       </div>
@@ -2811,43 +3002,53 @@ function AppraisalForm({initial,onSave,onBack,showToast,onConvert,onFinalize,onU
                   )}
                 </div>
               )}
+              {a.offerExpiry&&<div style={{fontSize:13,color:C.textLight,marginBottom:4}}>Offer valid until {fmtDate(a.offerExpiry)}</div>}
             </div>
           );
         })()}
-        {a.appraisedValue&&a.marketMid&&(()=>{
-          const totalCost=Number(a.appraisedValue)+Number(a.reconCost||0)+Number(a.certCost||0)+Number(a.pack||0);
-          const adjPct=Math.round((totalCost/Number(a.marketMid))*100);
-          const askingPrice=a.marketMid?Math.round(Number(a.marketMid)*0.98):null;
-          const cardBg={background:C.navyMuted,borderRadius:8,padding:'10px 12px',border:`1px solid ${C.border}`};
-          const lbl={fontSize:9,color:C.textLight,marginBottom:3,fontWeight:600,textTransform:'uppercase',letterSpacing:0.5};
-          return(
-            <div style={{marginTop:4}}>
-              <div style={{display:'grid',gridTemplateColumns:'repeat(auto-fit,minmax(120px,1fr))',gap:8,marginBottom:8}}>
-                <div style={cardBg}><div style={lbl}>Your Offer</div><div style={{fontSize:15,fontWeight:800,color:C.navy,fontFamily:'monospace'}}>{fmt(a.appraisedValue)}</div></div>
-                <div style={cardBg}><div style={lbl}>All-In Cost</div><div style={{fontSize:15,fontWeight:800,color:C.navy,fontFamily:'monospace'}}>{fmt(totalCost)}</div></div>
-                <div style={cardBg}><div style={lbl}>Proj. Gross</div><div style={{fontSize:15,fontWeight:800,color:projGross!==null&&projGross<0?C.red:C.green,fontFamily:'monospace'}}>{projGross!==null?fmt(projGross):'—'}</div></div>
-                <div style={cardBg}><div style={lbl}>Cost / Market</div><div style={{fontSize:15,fontWeight:800,fontFamily:'monospace',color:adjPct<=92?C.green:adjPct<=100?C.navy:C.red}}>{adjPct}%</div><div style={{fontSize:9,color:C.textLight,marginTop:1}}>Target 85–95%</div></div>
-                {askingPrice&&<div style={cardBg}><div style={lbl}>Suggested Retail</div><div style={{fontSize:15,fontWeight:800,color:C.navy,fontFamily:'monospace'}}>{fmt(askingPrice)}</div><div style={{fontSize:9,color:C.textLight,marginTop:1}}>98% of market mid</div></div>}
+        <button onClick={()=>{setSub('costs');window.scrollTo(0,0);}}
+          style={{width:'100%',display:'flex',alignItems:'center',gap:10,padding:'12px 2px',minHeight:44,marginTop:4,background:'none',border:'none',borderTop:`1px solid ${C.border}`,cursor:'pointer',fontFamily:'inherit',textAlign:'left'}}>
+          <span style={{fontSize:14,color:C.textDark,fontWeight:600,flexShrink:0}}>Costs and notes</span>
+          <span style={{fontSize:13,color:C.textLight,marginLeft:'auto',whiteSpace:'nowrap',overflow:'hidden',textOverflow:'ellipsis',minWidth:0}}>
+            Recon {money0(effRecon)} · cert {money0(effCert)} · pack {money0(effPack)}
+          </span>
+          <ChevronRight size={15} color={C.textLight} style={{flexShrink:0}}/>
+        </button>
+      </Sec>
+
+      <Sec title="Costs and notes" icon={DollarSign} hidden={sub!=='costs'} bare>
+        {(()=>{
+          const fromSettings=(v,d)=>(v===''||v==null)?`${money0(d)} from Settings`:'';
+          const fld={display:'block',fontSize:13,fontWeight:600,color:C.textMid,marginBottom:6};
+          const totalCost=Number(a.appraisedValue||0)+effRecon+effCert+effPack;
+          const costPct=a.appraisedValue&&a.marketMid?Math.round((totalCost/Number(a.marketMid))*100):null;
+          const retail=a.marketMid?Math.round(Number(a.marketMid)*0.98):null;
+          const tile={background:C.navyMuted,borderRadius:8,padding:'10px 12px',border:`1px solid ${C.border}`};
+          const tl={fontSize:13,color:C.textLight,marginBottom:3,fontWeight:600};
+          const tv={fontSize:17,fontWeight:800,color:C.navy};
+          return (
+            <div>
+              <div style={{display:'grid',gridTemplateColumns:'repeat(auto-fit,minmax(150px,1fr))',gap:12,marginBottom:14}}>
+                <div style={{minWidth:0}}><label style={fld}>Recon ($)</label><Input value={a.reconCost} onChange={v=>set('reconCost',v)} type="number" placeholder={fromSettings(a.reconCost,dealerCfg.avgRecon??1500)}/></div>
+                <div style={{minWidth:0}}><label style={fld}>Cert / transport ($)</label><Input value={a.certCost||''} onChange={v=>set('certCost',v)} type="number" placeholder={fromSettings(a.certCost,dealerCfg.defaultCert??0)}/></div>
+                <div style={{minWidth:0}}><label style={fld}>Pack ($)</label><Input value={a.pack||''} onChange={v=>set('pack',v)} type="number" placeholder={fromSettings(a.pack,dealerCfg.defaultPack??0)}/></div>
+                <div style={{minWidth:0}}><label style={fld}>Offer valid until</label><Input value={a.offerExpiry||''} onChange={v=>set('offerExpiry',v)} type="date" style={{width:'100%',minWidth:0,boxSizing:'border-box',maxWidth:'100%'}}/></div>
+                <div style={{minWidth:0}}><label style={fld}>Gross override ($)</label><Input value={a.targetGrossOverride||''} onChange={v=>set('targetGrossOverride',v)} type="number" placeholder="optional"/></div>
               </div>
+              {a.targetGrossOverride&&<div style={{fontSize:13,color:C.textLight,marginTop:-6,marginBottom:12,lineHeight:1.5}}>Overrides the target gross for this car in Buy at. Pricier units usually warrant more, unless they turn fast.</div>}
+              {a.appraisedValue&&a.marketMid&&(
+                <div style={{display:'grid',gridTemplateColumns:'repeat(auto-fit,minmax(130px,1fr))',gap:8,marginBottom:16}}>
+                  <div style={tile}><div style={tl}>All-in cost</div><div style={tv}>{fmt(totalCost)}</div></div>
+                  <div style={tile}><div style={tl}>Cost to market</div><div style={{...tv,color:costPct<=92?C.green:costPct<=100?C.navy:C.red}}>{costPct}%</div><div style={{fontSize:13,color:C.textLight,marginTop:2}}>target 85–95%</div></div>
+                  {retail&&<div style={tile}><div style={tl}>Suggested retail</div><div style={tv}>{fmt(retail)}</div><div style={{fontSize:13,color:C.textLight,marginTop:2}}>98% of market mid</div></div>}
+                </div>
+              )}
+              <label style={fld}>Notes</label>
+              <textarea value={a.notes} onChange={e=>set('notes',e.target.value)} placeholder="Recon items, special options, condition observations..." rows={6}
+                style={{width:'100%',padding:'12px 14px',background:'#fff',border:`1px solid ${C.borderStr}`,borderRadius:8,fontSize:14,fontFamily:'inherit',resize:'vertical',outline:'none',boxSizing:'border-box',lineHeight:1.6,color:C.textDark}}/>
             </div>
           );
         })()}
-        {/* Lien Information */}
-        <div style={{marginTop:10,paddingTop:10,borderTop:`1px solid ${C.border}`}}>
-          <div style={{fontSize:10,color:C.textLight,fontWeight:600,marginBottom:8,textTransform:'uppercase',letterSpacing:0.5}}>Lien Information</div>
-          <div style={{display:'flex',gap:8,flexWrap:'wrap',alignItems:'flex-end'}}>
-            <div style={{flex:1,minWidth:120,display:'flex',flexDirection:'column'}}>
-              <label style={{display:'block',fontSize:10,fontWeight:600,color:C.textMid,marginBottom:4}}>Lienholder</label>
-              <input value={a.lienHolder||''} onChange={e=>set('lienHolder',e.target.value)} placeholder="Bank / Finance Co."
-                style={{width:'100%',padding:'7px 10px',background:'#fff',border:`1px solid ${C.borderStr}`,borderRadius:6,fontSize:12,color:C.textDark,fontFamily:'inherit',outline:'none',boxSizing:'border-box'}}/>
-            </div>
-            <div style={{flex:1,minWidth:100,display:'flex',flexDirection:'column'}}>
-              <label style={{display:'block',fontSize:10,fontWeight:600,color:C.textMid,marginBottom:4}}>Payoff ($)</label>
-              <input type="number" value={a.lienPayoff||''} onChange={e=>set('lienPayoff',e.target.value)} 
-                style={{width:'100%',padding:'7px 10px',background:'#fff',border:`1px solid ${C.borderStr}`,borderRadius:6,fontSize:12,color:C.textDark,fontFamily:'inherit',outline:'none',boxSizing:'border-box'}}/>
-            </div>
-          </div>
-        </div>
       </Sec>
 
       <Sec title="Vehicle History" icon={ShieldCheck} tone="purple" hidden={sub!=='history'} bare>
@@ -2855,74 +3056,57 @@ function AppraisalForm({initial,onSave,onBack,showToast,onConvert,onFinalize,onU
       </Sec>
 
       <Sec title="Market Intelligence" icon={BarChart2} tone="blue" hidden={sub!=='market'} bare>
-        {/* Second opinion now sits beside Suggested Buy — no separate block. */}
-        {a._marketMeta?.trimMixed&&!marketStale&&(
-          <div style={{margin:'0 0 10px',padding:'8px 12px',background:'#FEF2F2',border:`1px solid ${C.red}`,borderRadius:6,fontSize:11,color:C.textMid,display:'flex',alignItems:'flex-start',gap:8}}>
-            <AlertTriangle size={12} color={C.red} style={{flexShrink:0,marginTop:1}}/>
-            <span>Only <strong>{a._marketMeta.trimMatchCount??0}</strong> comparable{(a._marketMeta.trimMatchCount??0)===1?'':'s'} matched <strong>{a._marketMeta.subjectTrim||'this trim'}</strong> — too few to price against, so the figures below include <strong>other trims</strong>. Review the comps before relying on this band.</span>
-          </div>
-        )}
-        {marketStale&&(
-          <div style={{margin:'0 0 10px',padding:'8px 12px',background:'#FFF7ED',border:`1px solid ${C.orange}`,borderRadius:6,fontSize:11,color:C.textMid,display:'flex',alignItems:'center',gap:8}}>
-            <RefreshCw size={12} color={C.orange}/>
-            <span>Trim changed to <strong>{a.series||'this trim'}</strong> — figures below are recalculated from the comps already loaded. Refresh only if the matching set looks too thin.</span>
-          </div>
-        )}
-        {/* Data age. Nothing refreshes itself, so this is the appraiser's only
-            signal that a confident-looking band is built on old comps. */}
-        {a.marketDataFetched&&(
-          <div style={{margin:'0 0 10px',padding:'8px 12px',borderRadius:6,fontSize:11,
-            background:dataIsStale(a.marketDataFetched)?'#FFF7ED':C.blueBg,
-            border:`1px solid ${dataIsStale(a.marketDataFetched)?C.orange:C.border}`,
-            color:C.textMid,display:'flex',alignItems:'center',gap:8}}>
-            <Clock size={12} color={dataIsStale(a.marketDataFetched)?C.orange:C.textLight}/>
-            <span>
-              Market data from <strong>{fmtDate(a.marketDataFetched)}</strong>{dataAgeLabel(a.marketDataFetched)}.
-              {dataIsStale(a.marketDataFetched)?' Consider refreshing before you commit to a number.':' Refresh only if you need today\u2019s market.'}
-            </span>
-            <button onClick={a.vin?.length===17?fetchMkt:fetchMktBySpec} disabled={ml}
-              style={{marginLeft:'auto',background:'none',border:`1px solid ${C.borderStr}`,borderRadius:5,padding:'3px 9px',fontSize:11,fontWeight:600,color:C.textDark,cursor:ml?'default':'pointer',fontFamily:'inherit',whiteSpace:'nowrap'}}>
-              {ml?'Refreshing\u2026':'Refresh'}
-            </button>
-          </div>
-        )}
-        {/* Filters sit behind a control. Nobody opens this page to set a radius
-            — they open it to see the cars, so the cars come first. */}
-        <div style={{display:'flex',alignItems:'center',gap:14,marginBottom:12}}>
-          <button onClick={()=>setFiltersOpen(o=>!o)}
-            style={{background:'none',border:'none',padding:0,fontSize:12.5,color:C.textMid,cursor:'pointer',fontFamily:'inherit',display:'flex',alignItems:'center',gap:5}}>
-            {filtersOpen?'Hide filters':'Filters'}
-            <span style={{color:C.textLight}}>· {a.searchDistance||150} km</span>
-          </button>
-          <button onClick={a.vin?.length===17?fetchMkt:fetchMktBySpec}
-            disabled={ml||!(a.vin?.length===17||(a.year&&a.make&&a.model))} aria-label="Refresh"
-            style={{background:'none',border:'none',padding:0,marginLeft:'auto',color:C.textLight,cursor:ml?'default':'pointer',display:'flex'}}>
-            <RefreshCw size={14} style={{animation:ml?'spin 1s linear infinite':undefined}}/>
+        {/* At most one warning: the one that most changes how far to trust the
+            number. Trim just changed, then other trims mixed in, then mostly
+            long-listed cars, then thin data, then old data, then price cuts. */}
+        {(()=>{
+          const meta=a._marketMeta||{};
+          const n=(a._comps||[]).filter(c=>c.status!=='dropped').length||meta.activeCount||a.activeComps||0;
+          let w=null;
+          if(marketStale) w=`Trim changed to ${a.series||'this trim'}. The figures are recalculated from the listings already loaded. Refresh only if the set looks thin.`;
+          else if(a.marketMid&&meta.trimMixed) w=`Only ${meta.trimMatchCount??0} listing${(meta.trimMatchCount??0)===1?'':'s'} matched ${meta.subjectTrim||'this trim'}, so other trims are included. Check the listings before relying on this range.`;
+          else if(a.marketMid&&meta.staleFallback) w=`Most of these have been listed over ${meta.staleDays||200} days. Long-sitting cars are often sold or mispriced, so this range is weak evidence.`;
+          else if(a.marketMid&&n>0&&n<5) w=`Only ${n} listing${n===1?'':'s'} found. Treat the range as a rough guide.`;
+          else if(a.marketDataFetched&&dataIsStale(a.marketDataFetched)) w=`This market data is from ${fmtDate(a.marketDataFetched)}. Consider refreshing before you commit to a number.`;
+          else if(a.marketMid&&n){
+            const cs=(a._comps||[]).filter(c=>c.status!=='dropped'&&Number.isFinite(c.priceChangePct)&&c.priceChangePct<0);
+            if(cs.length&&cs.length/n>=0.25){
+              const avg=Math.round(cs.reduce((t,c)=>t+Math.abs(c.priceChangePct),0)/cs.length*10)/10;
+              w=`${cs.length} of ${n} have cut their price, by ${avg}% on average, so asking prices are running ahead of the market.`;
+            }
+          }
+          if(!w) return null;
+          return (
+            <div style={{margin:'0 0 12px',padding:'10px 12px',background:C.orangeBg,border:`1px solid ${C.orange}`,borderRadius:8,fontSize:13,color:C.textMid,lineHeight:1.5,display:'flex',gap:8,alignItems:'flex-start'}}>
+              <AlertTriangle size={14} color={C.orange} style={{flexShrink:0,marginTop:3}}/>
+              <span>{w}</span>
+            </div>
+          );
+        })()}
+        <div style={{display:'flex',alignItems:'center',gap:10,marginBottom:8,fontSize:13,color:C.textLight}}>
+          <span style={{minWidth:0}}>{a.marketDataFetched?`Market data from ${fmtDate(a.marketDataFetched)}${dataAgeLabel(a.marketDataFetched)}`:(ml?'Loading listings…':'No market data yet')}</span>
+          <button onClick={a.vin?.length===17?fetchMkt:fetchMktBySpec} disabled={ml||!(a.vin?.length===17||(a.year&&a.make&&a.model))}
+            style={{marginLeft:'auto',minHeight:44,background:'none',border:`1px solid ${C.borderStr}`,borderRadius:8,padding:'0 14px',fontSize:13,fontWeight:600,color:C.textDark,cursor:ml?'default':'pointer',fontFamily:'inherit',whiteSpace:'nowrap',display:'flex',alignItems:'center',gap:6}}>
+            <RefreshCw size={14} style={{animation:ml?'spin 1s linear infinite':undefined}}/>{ml?'Refreshing…':'Refresh'}
           </button>
         </div>
-        <div style={{display:filtersOpen?'flex':'none',gap:10,marginBottom:14,flexWrap:'wrap',alignItems:'flex-end'}}>
-          <div style={{minWidth:0}}>
-            <label style={{display:'block',fontSize:10,fontWeight:600,color:C.textMid,marginBottom:4}}>Distance</label>
-            <div style={{display:'flex',alignItems:'center',gap:6}}>
-              <select value={a.searchDistance||150} onChange={e=>recompute({searchDistance:e.target.value,_radius:e.target.value})}
-                style={{padding:'7px 10px',background:'#fff',border:`1px solid ${C.borderStr}`,borderRadius:6,fontSize:12,fontFamily:'inherit',outline:'none'}}>
-                {DISTANCE_OPTS.map(d=><option key={d} value={d}>{d}</option>)}
-              </select>
-              <span style={{fontSize:11,color:C.textLight}}>km</span>
+        {/* Filters as taps. They narrow the listings already loaded, so none of
+            them costs a search. */}
+        {(a._comps||[]).length>0&&(()=>{
+          const chip=on=>({minHeight:44,padding:'0 14px',borderRadius:22,border:`1px solid ${on?C.navy:C.borderStr}`,background:on?C.navy:'#fff',color:on?'#fff':C.textDark,fontSize:14,fontWeight:on?700:500,cursor:'pointer',fontFamily:'inherit'});
+          const km=Number(a.odometer)||0;
+          const kmOn=!!(a.odoFrom||a.odoTo);
+          const dist=String(a.searchDistance||150);
+          return (
+            <div style={{display:'flex',flexWrap:'wrap',gap:8,marginBottom:14}}>
+              {!!a.series&&<button type="button" onClick={()=>recompute({_likeMine:!a._likeMine})} style={chip(!!a._likeMine)}>Like mine</button>}
+              {km>0&&<button type="button" onClick={()=>recompute(kmOn?{odoFrom:'',odoTo:''}:{odoFrom:String(Math.round(km*0.75/1000)*1000),odoTo:String(Math.round(km*1.25/1000)*1000)})} style={chip(kmOn)}>Similar km</button>}
+              {['50','100','150','250','All'].map(d=>(
+                <button key={d} type="button" onClick={()=>recompute({searchDistance:d,_radius:d})} style={chip(dist===d)}>{d==='All'?'Any distance':`${d} km`}</button>
+              ))}
             </div>
-          </div>
-          <div style={{minWidth:0}}>
-            <label style={{display:'block',fontSize:10,fontWeight:600,color:C.textMid,marginBottom:4}}>Odometer Range</label>
-            <div style={{display:'flex',alignItems:'center',gap:4}}>
-              <input type="number" value={a.odoFrom||''} onChange={e=>recompute({odoFrom:e.target.value})} placeholder="From"
-                style={{width:70,padding:'7px 8px',background:'#fff',border:`1px solid ${C.borderStr}`,borderRadius:6,fontSize:11,fontFamily:'inherit',outline:'none'}}/>
-              <span style={{fontSize:10,color:C.textLight}}>to</span>
-              <input type="number" value={a.odoTo||''} onChange={e=>recompute({odoTo:e.target.value})} placeholder="To"
-                style={{width:70,padding:'7px 8px',background:'#fff',border:`1px solid ${C.borderStr}`,borderRadius:6,fontSize:11,fontFamily:'inherit',outline:'none'}}/>
-              <span style={{fontSize:10,color:C.textLight}}>km</span>
-            </div>
-          </div>
-        </div>
+          );
+        })()}
         {!a.marketMid?(
           <div style={{padding:'14px 0',fontSize:12.5,color:C.textLight,lineHeight:1.5}}>
             {(()=>{
@@ -2962,6 +3146,7 @@ function AppraisalForm({initial,onSave,onBack,showToast,onConvert,onFinalize,onU
                 days!=null?`${days} days listed`:null,
                 a._medianCompMileage?`${fmtN(a._medianCompMileage)} km typical`:null,
                 mds!=null?`${mds}-day supply${mds<=45?' · moving fast':mds>=90?' · slow segment':''}`:null,
+                meta.staleDropped>0?`${meta.staleDropped} long-listed left out`:null,
               ].filter(Boolean);
               return (
                 <div style={{marginBottom:16}}>
@@ -3006,82 +3191,57 @@ function AppraisalForm({initial,onSave,onBack,showToast,onConvert,onFinalize,onU
                       </div>
                     );
                   })()}
-                  {a._marketMeta?.staleFallback&&(
-                    <div style={{fontSize:12.5,color:C.orange,marginTop:8,lineHeight:1.5}}>
-                      Most of these have been listed over {a._marketMeta.staleDays||200} days. Long-sitting cars are often already sold or mispriced, so this range is weak evidence.
-                    </div>
-                  )}
-                  {a._marketMeta?.staleDropped>0&&(
-                    <div style={{fontSize:12.5,color:C.textLight,marginTop:6,lineHeight:1.5}}>
-                      {a._marketMeta.staleDropped} listing{a._marketMeta.staleDropped===1?'':'s'} excluded for sitting over {a._marketMeta.staleDays||200} days.
-                    </div>
-                  )}
-                  {thin&&(
-                    <div style={{fontSize:12.5,color:C.orange,marginTop:8,lineHeight:1.5}}>
-                      Thin data — treat as directional.
-                    </div>
-                  )}
-                  {/* Widespread discounting means asking prices are ahead of what
-                      buyers will pay, so the band above reads high. */}
+                  {/* Where this car sits in the range. Its dot is the middle
+                      price nudged for its km against the listings' typical km. */}
                   {(()=>{
-                    const cs=(a._comps||[]).filter(c=>Number.isFinite(c.priceChangePct)&&c.priceChangePct<0);
-                    if(!cs.length||!n) return null;
-                    const share=Math.round((cs.length/n)*100);
-                    const avg=Math.round(cs.reduce((t,c)=>t+Math.abs(c.priceChangePct),0)/cs.length*10)/10;
-                    if(share<25) return null;
+                    const lo=Number(a.marketLow), hi=Number(a.marketHigh), mid=Number(a.marketMid);
+                    if(!(lo>0&&hi>lo&&mid>0)) return null;
+                    const avgKm=a.marketAvgOdometer||a._medianCompMileage;
+                    const car=Math.round(mid+((a.odometer&&avgKm)?(odometerAdj(a.odometer,avgKm)||0):0));
+                    const pos=v=>Math.max(0,Math.min(100,((v-lo)/(hi-lo))*100));
                     return (
-                      <div style={{fontSize:12.5,color:C.orange,marginTop:8,lineHeight:1.5}}>
-                        {cs.length} of {n} have cut their price, averaging {avg}% — asks are running ahead of the market, so treat this range as optimistic.
+                      <div style={{margin:'16px 0 4px'}}>
+                        <div style={{position:'relative',height:8,borderRadius:4,background:C.navyMuted,border:`1px solid ${C.border}`}}>
+                          <div style={{position:'absolute',left:`${pos(mid)}%`,top:-4,width:2,height:14,background:C.textLight,transform:'translateX(-1px)'}}/>
+                          <div title="This car" style={{position:'absolute',left:`${pos(car)}%`,top:-7,width:20,height:20,borderRadius:10,background:C.navy,border:'3px solid #fff',boxShadow:'0 1px 4px rgba(0,0,0,0.3)',transform:'translateX(-10px)'}}/>
+                        </div>
+                        <div style={{display:'flex',justifyContent:'space-between',gap:8,fontSize:13,color:C.textLight,marginTop:10}}>
+                          <span>{fmt(lo)}</span>
+                          <span style={{color:C.navy,fontWeight:700}}>This car ≈ {fmt(car)}</span>
+                          <span>{fmt(hi)}</span>
+                        </div>
                       </div>
                     );
                   })()}
-                  {a._marketMeta?.trimMixed&&(
-                    <div style={{fontSize:12.5,color:C.orange,marginTop:6,lineHeight:1.5}}>
-                      Includes other trims — only {a._marketMeta.trimMatchCount??0} matched {a._marketMeta.subjectTrim||'this trim'}.
+                </div>
+              );
+            })()}
+            {/* The listings, in two tabs over the same filtered set. */}
+            {(()=>{
+              const all=filterComps(a._comps||[],compOptsFor(a));
+              if(!all.length) return null;
+              const nl=all.filter(c=>c.status!=='dropped').length;
+              const ns=all.filter(c=>c.status==='dropped').length;
+              const tab=(k,label,cnt)=>(
+                <button type="button" onClick={()=>setCompTab(k)}
+                  style={{flex:1,minHeight:44,border:'none',borderBottom:`2px solid ${compTab===k?C.navy:'transparent'}`,background:'none',fontSize:14,fontWeight:compTab===k?700:500,color:compTab===k?C.navy:C.textMid,cursor:'pointer',fontFamily:'inherit'}}>
+                  {label} ({cnt})
+                </button>
+              );
+              const s=a._soldStats;
+              return (
+                <div style={{marginBottom:10}}>
+                  <div style={{display:'flex',borderBottom:`1px solid ${C.border}`,marginBottom:10}}>
+                    {tab('listed','For sale',nl)}{tab('sold','Sold',ns)}
+                  </div>
+                  {compTab==='sold'&&s&&s.count>0&&(
+                    <div style={{fontSize:13,color:C.textMid,lineHeight:1.5,marginBottom:10}}>
+                      {s.count} came off the market recently{s.avgPrice!=null?` at about ${fmt(s.avgPrice)} asking`:''}{s.avgDts!=null?` after ${s.avgDts} days`:''}{s.avgOdo!=null?`, ${fmtN(s.avgOdo)} km on average`:''}. Usually sold, not guaranteed, and kept out of the range above.
                     </div>
                   )}
-                </div>
-              );
-            })()}
-            {/* Live Competitive Set — real VinAudit listings with links */}
-            {a._comps&&a._comps.length>0&&<div style={{marginBottom:10}}><CompSet comps={a._comps} myPrice={a.appraisedValue} myKm={a.odometer} subjectTrim={a.series}/></div>}
-            {/* Odometer Adjustment */}
-            {a.odometer&&a.marketAvgOdometer&&(()=>{
-              const adj=odometerAdj(a.odometer,a.marketAvgOdometer);
-              if(!adj) return null;
-              return(
-                <div style={{background:adj>0?C.greenBg:C.orangeBg,border:`1px solid ${adj>0?C.green:C.orange}`,borderRadius:7,padding:'8px 12px',display:'flex',justifyContent:'space-between',alignItems:'center',marginBottom:10}}>
-                  <span style={{fontSize:11,fontWeight:600,color:adj>0?C.green:C.orange}}>Odometer Adjustment vs Market Avg</span>
-                  <span style={{fontSize:13,fontWeight:800,fontFamily:'monospace',color:adj>0?C.green:C.orange}}>{adj>0?'+':''}{fmt(adj)}</span>
-                </div>
-              );
-            })()}
-            {/* Recently Sold — REAL market data (dropped listings), kept separate
-                from the active price stats above. Never feeds Low/Mid/High. */}
-            {a._soldStats&&a._soldStats.count>0&&(()=>{
-              const s=a._soldStats;
-              return(
-                <div style={{background:'#fff',border:`1px solid ${C.border}`,borderRadius:8,overflow:'hidden',marginBottom:2}}>
-                  <div style={{padding:'8px 12px',background:C.navyMuted,borderBottom:`1px solid ${C.border}`,fontSize:11,fontWeight:700,color:C.navy,display:'flex',justifyContent:'space-between',alignItems:'center'}}>
-                    <span>Recently Sold — Comparable Market</span>
-                    <span style={{fontSize:10,color:C.textLight,fontWeight:500}}>excluded from pricing above</span>
-                  </div>
-                  <div style={{display:'grid',gridTemplateColumns:'repeat(4,1fr)'}}>
-                    {[
-                      {l:'Sold',v:s.count},
-                      {l:'Avg Days to Sell',v:s.avgDts!=null?s.avgDts:'—'},
-                      {l:'Avg Sold Price',v:s.avgPrice!=null?fmt(s.avgPrice):'—'},
-                      {l:'Avg KM',v:s.avgOdo!=null?fmtN(s.avgOdo):'—'},
-                    ].map((c,i)=>(
-                      <div key={c.l} style={{padding:'10px 12px',borderRight:i<3?`1px solid ${C.border}`:'none',textAlign:'center'}}>
-                        <div style={{fontSize:10,fontWeight:600,color:C.textLight,marginBottom:4}}>{c.l}</div>
-                        <div style={{fontSize:13,fontWeight:800,color:C.navy,fontFamily:'monospace'}}>{c.v}</div>
-                      </div>
-                    ))}
-                  </div>
-                  <div style={{padding:'6px 12px',background:'rgba(0,0,0,0.02)',borderTop:`1px solid ${C.border}`,fontSize:10,color:C.textLight}}>
-                    Based on comparable listings that dropped off the market (likely sold). Shown for context only.
-                  </div>
+                  {(compTab==='sold'?ns:nl)>0
+                    ? <CompSet key={compTab} comps={all} mode={compTab} myPrice={a.appraisedValue} myKm={a.odometer} subjectTrim={a.series}/>
+                    : <div style={{fontSize:13,color:C.textLight,padding:'8px 0'}}>{compTab==='sold'?'No recently sold listings in this set.':'No listings for sale in this set.'}</div>}
                 </div>
               );
             })()}
@@ -3100,14 +3260,15 @@ function AppraisalForm({initial,onSave,onBack,showToast,onConvert,onFinalize,onU
         </div>
       </Sec>
 
-      <Sec title="Customer Information" icon={User} tone="orange" hidden={sub!=='customer'} bare>
+      <Sec title="Customer and loan" icon={User} tone="orange" hidden={sub!=='customer'} bare>
         <div style={{display:'flex',flexWrap:'wrap',gap:10}}>
           <Field label="First Name" half><Input value={a.firstName} onChange={v=>set('firstName',v)} placeholder="John"/></Field>
           <Field label="Last Name" half><Input value={a.lastName} onChange={v=>set('lastName',v)} placeholder="Smith"/></Field>
           <Field label="Phone" half><Input value={a.phone} onChange={v=>set('phone',v)} placeholder="416-555-0100" type="tel"/></Field>
           <Field label="Email" half><Input value={a.email} onChange={v=>set('email',v)} placeholder="john@email.com" type="email"/></Field>
           <Field label="Province" half><Sel value={a.province} onChange={v=>set('province',v)} options={['ON','QC','BC','AB','MB','SK','NS','NB','NL','PE','NT','YT','NU']}/></Field>
-          <Field label="Lien Payoff ($)" half><Input value={a.lienPayoff} onChange={v=>set('lienPayoff',v)} type="number" placeholder="0"/></Field>
+          <Field label="Lienholder" half><Input value={a.lienHolder||''} onChange={v=>set('lienHolder',v)} placeholder="Bank / finance co."/></Field>
+          <Field label="Loan payoff ($)" half><Input value={a.lienPayoff} onChange={v=>set('lienPayoff',v)} type="number" placeholder="0"/></Field>
         </div>
       </Sec>
 
@@ -3120,7 +3281,7 @@ function AppraisalForm({initial,onSave,onBack,showToast,onConvert,onFinalize,onU
           {!sub&&(
             <div style={{marginTop:14,border:`1px solid ${C.border}`,borderRadius:10,overflow:'hidden',background:'#fff'}}>
               {[
-                {id:'customer', label:'Customer',       value:[a.firstName,a.lastName].filter(Boolean).join(' ')||'None'},
+                {id:'customer', label:'Customer and loan', value:[[a.firstName,a.lastName].filter(Boolean).join(' '),Number(a.lienPayoff)?`owes ${fmt(a.lienPayoff)}`:''].filter(Boolean).join(' · ')||'None'},
                 {id:'log',      label:'Activity',       value:`${(a.log||[]).length} entries`},
               ].map((r,i,arr)=>(
                 <button key={r.id} onClick={()=>{setSub(r.id);window.scrollTo(0,0);}}
@@ -3139,6 +3300,56 @@ function AppraisalForm({initial,onSave,onBack,showToast,onConvert,onFinalize,onU
         <span>Created {new Date(a.createdAt).toLocaleString('en-CA',{dateStyle:'medium',timeStyle:'short'})}</span>
         <span>Last saved {savedAt?new Date(savedAt).toLocaleString('en-CA',{dateStyle:'medium',timeStyle:'short'}):'—'}</span>
       </div>
+
+      {/* Bottom bar. Three outcomes, always in reach with a thumb: it sticks
+          to the bottom of the screen (above the tab bar on a phone). */}
+      {!sub&&(()=>{
+        const b=(kind)=>({flex:1,minHeight:48,borderRadius:10,fontSize:15,fontWeight:700,cursor:'pointer',fontFamily:'inherit',
+          border:kind==='ghost'?`1px solid ${C.borderStr}`:'none',
+          background:kind==='primary'?C.navy:kind==='green'?C.green:'#fff',
+          color:kind==='ghost'?C.textDark:'#fff'});
+        return (
+          <div className="appr-actions" style={{position:'sticky',bottom:0,zIndex:40,background:'#fff',borderTop:`1px solid ${C.border}`,margin:'8px -4px 0',padding:'10px 4px calc(10px + env(safe-area-inset-bottom))',display:'flex',gap:8,alignItems:'center'}}>
+            {a.status==='purchased'?(
+              <div style={{flex:1,fontSize:15,fontWeight:700,color:C.green,padding:'12px 4px'}}>Bought · in inventory</div>
+            ):locked?(
+              <>
+                <div style={{flex:1,fontSize:14,color:C.purple,fontWeight:600}}>Locked</div>
+                <button onClick={()=>onUnlock&&onUnlock(aRef.current)} style={b('ghost')}>Unlock to edit</button>
+              </>
+            ):a.status==='lost'?(
+              <>
+                <div style={{flex:1,fontSize:14,color:C.red,fontWeight:600,minWidth:0,overflow:'hidden',textOverflow:'ellipsis',whiteSpace:'nowrap'}}>Lost{a.lostReason?` · ${a.lostReason}`:''}</div>
+                <button onClick={reopen} style={b('ghost')}>Reopen</button>
+              </>
+            ):(
+              <>
+                <button onClick={askOffer} style={b('primary')}>{a.status==='offer_made'?'Update offer':'Make offer'}</button>
+                <button onClick={askBought} style={b('green')}>Bought</button>
+                <button onClick={()=>setSheet('lost')} style={b('ghost')}>Lost</button>
+              </>
+            )}
+          </div>
+        );
+      })()}
+
+      {sheet==='offer'&&(
+        <ChoiceSheet title="How long is the offer good for?" note={`This marks the appraisal Offer made and prints the customer's offer sheet for ${fmt(a.appraisedValue)}.`} onClose={()=>setSheet(null)}>
+          {[3,7,14].map(d=><button key={d} type="button" onClick={()=>makeOffer(d)} style={sheetBtn(d===7)}>{d} days</button>)}
+        </ChoiceSheet>
+      )}
+      {sheet==='lost'&&(
+        <ChoiceSheet title="Why was it lost?" onClose={()=>setSheet(null)}>
+          {['Our offer was too low','Sold it somewhere else','Kept the car','No reply','Other'].map(r=>(
+            <button key={r} type="button" onClick={()=>markLost(r)} style={sheetBtn(false)}>{r}</button>
+          ))}
+        </ChoiceSheet>
+      )}
+      {sheet==='bought'&&(
+        <ChoiceSheet title={`Bought for ${fmt(a.appraisedValue)}?`} note={can('finalize')?'This locks the appraisal and moves the car to inventory.':'This moves the car to inventory.'} onClose={()=>setSheet(null)}>
+          <button type="button" onClick={doBought} style={sheetBtn(true)}>Yes, it's bought</button>
+        </ChoiceSheet>
+      )}
     </div>
   );
 }
@@ -4055,6 +4266,7 @@ export default function Vantage() {
   useEffect(()=>{ appraisalsRef.current=appraisals; },[appraisals]);
   useEffect(()=>{ vehiclesRef.current=vehicles; },[vehicles]);
   const [showUserMenu,setShowUserMenu]=useState(false);
+  const [showMore,setShowMore]=useState(false);   // phone tab bar: the More sheet
   // Customer leads from the widget (pending appraisals). Fetched from the backend.
   const [leads,setLeads]=useState([]);
   const [leadsLoading,setLeadsLoading]=useState(false);
@@ -4648,22 +4860,31 @@ export default function Vantage() {
       {/* VIN Scanner Modal */}
       {showScanner&&<VINScanner onVINDetected={handleScanVIN} onClose={()=>setShowScanner(false)}/>}
 
-      {/* Mobile Bottom Navigation */}
+      {/* Mobile Bottom Navigation: four tabs. Leads, Reports and Settings live
+          under More, which carries the new-leads count so it's never missed. */}
       <div className="mobile-bottom-nav" style={{display:'none',justifyContent:'space-around',alignItems:'center'}}>
         {[
-          {k:'dashboard',l:'Home',I:LayoutDashboard},
-          {k:'leads',l:'Leads',I:Zap,badge:leads.length||null},
-          {k:'new',l:'New',I:Plus,special:true},
-          {k:'appraisals',l:'Appraisals',I:ClipboardList},
-          
+          {k:'dashboard',l:'Home',I:LayoutDashboard,on:cur==='dashboard'},
+          {k:'appraisals',l:'Appraise',I:ClipboardList,on:cur==='appraisals'||cur==='appraisal'||cur==='new'},
+          {k:'inventory',l:'Inventory',I:Package,on:cur==='inventory'||cur==='vehicle'||cur==='sticker'||cur==='stickers'},
+          {k:'more',l:'More',I:MoreVertical,on:showMore||cur==='leads'||cur==='reports'||cur==='settings',badge:leads.length||null},
         ].map(n=>(
-          <button key={n.k} onClick={()=>n.special?nav('new_appraisal'):nav(n.k)} style={{display:'flex',flexDirection:'column',alignItems:'center',gap:3,background:n.special?'#1C2D5E':'none',border:'none',borderRadius:n.special?12:0,padding:n.special?'10px 16px':'6px 8px',cursor:'pointer',flex:1,color:n.special?'#fff':cur===n.k?'#1C2D5E':'#8C95A0',position:'relative'}}>
-            <n.I size={n.special?22:18} color={n.special?'#fff':cur===n.k?'#1C2D5E':'#8C95A0'}/>
-            {n.badge>0&&<span style={{position:'absolute',top:2,right:'50%',marginRight:-18,background:C.orange,color:'#fff',borderRadius:10,padding:'0px 5px',fontSize:9,fontWeight:700}}>{n.badge}</span>}
-            <span style={{fontSize:9,fontWeight:n.special?800:cur===n.k?700:400,letterSpacing:0.3}}>{n.l}</span>
+          <button key={n.k} onClick={()=>{ if(n.k==='more'){setShowMore(m=>!m);return;} setShowMore(false); nav(n.k); }}
+            style={{display:'flex',flexDirection:'column',alignItems:'center',justifyContent:'center',gap:3,background:'none',border:'none',padding:'6px 8px',minHeight:48,cursor:'pointer',flex:1,color:n.on?'#1C2D5E':'#5F6B7A',position:'relative'}}>
+            <n.I size={20} color={n.on?'#1C2D5E':'#5F6B7A'}/>
+            {n.badge>0&&<span style={{position:'absolute',top:2,right:'50%',marginRight:-20,background:C.orange,color:'#fff',borderRadius:10,padding:'0 6px',fontSize:13,fontWeight:700,lineHeight:'18px'}}>{n.badge}</span>}
+            <span style={{fontSize:13,fontWeight:n.on?700:500}}>{n.l}</span>
           </button>
         ))}
       </div>
+      {showMore&&(
+        <ChoiceSheet title="More" onClose={()=>setShowMore(false)}>
+          <button type="button" onClick={()=>{setShowMore(false);nav('new_appraisal');}} style={sheetBtn(true)}>New appraisal</button>
+          <button type="button" onClick={()=>{setShowMore(false);nav('leads');}} style={sheetBtn(false)}>Leads{leads.length?` (${leads.length})`:''}</button>
+          {can('reports')&&<button type="button" onClick={()=>{setShowMore(false);nav('reports');}} style={sheetBtn(false)}>Reports</button>}
+          {can('sysAdmin')&&<button type="button" onClick={()=>{setShowMore(false);nav('settings');}} style={sheetBtn(false)}>Settings</button>}
+        </ChoiceSheet>
+      )}
       <style>{`
     @import url('https://fonts.googleapis.com/css2?family=Inter:wght@300;400;500;600;700;800;900&display=swap');
     * { box-sizing: border-box; margin: 0; padding: 0; }
@@ -4733,6 +4954,25 @@ export default function Vantage() {
       input, select, textarea {
         font-size: 16px !important;
       }
+      /* The appraisal's action bar sits just above the tab bar. */
+      .appr-actions {
+        bottom: calc(60px + env(safe-area-inset-bottom)) !important;
+        padding-bottom: 10px !important;
+      }
+      /* Phone pass: nothing on the appraisal page under 13px. Most sizes are
+         inline styles, so this lifts them from here rather than editing every
+         one by hand. */
+      .appraisal-page [style*="font-size: 9px"],
+      .appraisal-page [style*="font-size: 9.5px"],
+      .appraisal-page [style*="font-size: 10px"],
+      .appraisal-page [style*="font-size: 10.5px"],
+      .appraisal-page [style*="font-size: 11px"],
+      .appraisal-page [style*="font-size: 11.5px"],
+      .appraisal-page [style*="font-size: 12px"],
+      .appraisal-page [style*="font-size: 12.5px"] {
+        font-size: 13px !important;
+      }
+      .appraisal-page select { min-height: 44px; }
     }
   `}</style>
     </div>
