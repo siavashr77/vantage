@@ -2,12 +2,13 @@ import crypto from 'crypto'
 import express from 'express'
 import cors from 'cors'
 import helmet from 'helmet'
-import rateLimit from 'express-rate-limit'
+import rateLimit, { ipKeyGenerator } from 'express-rate-limit'
 import fetch from 'node-fetch'
 import nodemailer from 'nodemailer'
 import { readFileSync } from 'fs'
+import { isIP } from 'net'
 import pg from 'pg'
-import { computeSuggestedBuy, confidenceFrom, accidentDeduction } from './shared/suggestedBuy.js'
+import { computeSuggestedBuy, confidenceFrom, accidentDeduction, needsNeighbourComps, yearStepFrom, adjustNeighbourComps } from './shared/suggestedBuy.js'
 
 const app = express()
 // Railway (and most hosts) inject PORT; fall back to 3001 for local dev.
@@ -16,6 +17,17 @@ const PORT = process.env.PORT || 3001
 // Behind Railway's proxy — needed so express-rate-limit sees real client IPs
 // (via X-Forwarded-For) instead of the proxy's IP.
 app.set('trust proxy', 1)
+
+// The visitor's own address. Railway's edge puts it in X-Real-IP. req.ip alone
+// is NOT enough here: behind Railway it resolves to an internal hop shared by
+// every visitor, which made the per-visitor caps and rate limits count the
+// whole site as one person (a RAV4 seller got no price on Dec 14 because of
+// it). Falls back to req.ip when the header is missing or not an address.
+function clientIp(req) {
+  const real = String(req.headers['x-real-ip'] || '').trim()
+  return isIP(real) ? real : (req.ip || '')
+}
+const visitorKey = req => ipKeyGenerator(clientIp(req))
 
 // ── Security headers (helmet) ────────────────────────────────────────
 // Sensible defaults. CSP is left off here because the API serves JSON, not
@@ -55,12 +67,12 @@ app.use(express.json({ limit: '12mb' }))
 // and/or an Anthropic call) so the public can't drain the API budget or flood us.
 const generalLimiter = rateLimit({
   windowMs: 60 * 1000, max: 120,            // 120 req/min/IP across the API
-  standardHeaders: true, legacyHeaders: false,
+  standardHeaders: true, legacyHeaders: false, keyGenerator: visitorKey,
   message: { error: 'Too many requests — please slow down.' },
 })
 const strictLimiter = rateLimit({
   windowMs: 60 * 1000, max: 15,             // 15 req/min/IP on costly/public routes
-  standardHeaders: true, legacyHeaders: false,
+  standardHeaders: true, legacyHeaders: false, keyGenerator: visitorKey,
   message: { error: 'Too many requests — please try again in a minute.' },
 })
 // Lead submission is public by necessity and can't sit behind auth. Someone
@@ -69,7 +81,7 @@ const strictLimiter = rateLimit({
 // this form once; five an hour is generous for a household behind one IP.
 const leadSubmitLimiter = rateLimit({
   windowMs: 60 * 60 * 1000, max: 5,
-  standardHeaders: true, legacyHeaders: false,
+  standardHeaders: true, legacyHeaders: false, keyGenerator: visitorKey,
   message: { error: 'Too many estimate requests from this connection. Please try again later, or call us.' },
 })
 app.use('/api/', generalLimiter)
@@ -479,44 +491,43 @@ app.get('/api/trims', strictLimiter, async (req, res) => {
   const model = (req.query.model || '').toString().trim()
   if (!make || !model) return res.status(400).json({ error: 'make and model required' })
   if (!MARKETCHECK_API_KEY) return res.json({ success: true, trims: [] })
-  const key = `trims|${year}|${make}|${model}`.toLowerCase()
-  // Permanent store — no TTL.
-  if (pool) {
-    try {
-      const c = await pool.query(`SELECT market FROM market_cache WHERE cache_key=$1`, [key])
-      if (c.rows[0]) return res.json({ success: true, trims: c.rows[0].market.trims || [], cached: true })
-    } catch {}
-  }
-  // Not learned yet. Without an explicit fetch request, say so and spend
-  // nothing — the form falls back to free text plus "Mine isn't listed".
-  if (req.query.fetch !== '1') {
-    return res.json({ success: true, trims: [], known: false })
-  }
   try {
-    const params = new URLSearchParams({
-      api_key: MARKETCHECK_API_KEY, country: 'CA', car_type: 'used',
-      make, model, rows: '1', facets: 'trim|0|60|1',
-    })
-    if (year) params.set('year', year)
-    const r = await mcFetch(`${MC_HOST}/search/car/active?${params.toString()}`)
-    if (!r.ok) throw new Error(await mcErrorMessage(r))
-    const d = await r.json()
-    const raw = (d.facets && d.facets.trim) || []
-    // Sort by frequency (facets already are), keep the label only.
-    const trims = raw.map(t => t.item).filter(Boolean)
-    if (pool && trims.length) {
-      try {
-        await pool.query(
-          `INSERT INTO market_cache(cache_key, market) VALUES($1,$2)
-           ON CONFLICT (cache_key) DO UPDATE SET market=$2, cached_at=now()`,
-          [key, JSON.stringify({ trims })]
-        )
-      } catch {}
+    // A live lookup is spent only on a model MarketCheck actually lists for
+    // this year+make (or when a dealer explicitly asks with ?fetch=1), so
+    // made-up model names can't each cost a call.
+    let allowLive = req.query.fetch === '1'
+    if (!allowLive && /^\d{4}$/.test(year)) {
+      const models = await mcModelsFor(year, make)
+      allowLive = !!(models && (mcBodyFamily(models, model).length ||
+        models.some(m => m.name.toLowerCase().replace(/[^a-z0-9]/g, '') === model.toLowerCase().replace(/[^a-z0-9]/g, ''))))
     }
-    res.json({ success: true, trims })
+    const trims = await mcTrimsFor(year, make, model, { allowLive })
+    res.json({ success: true, trims: trims || [], known: trims !== null })
   } catch (err) {
     console.error('trims error:', err.message)
     res.json({ success: true, trims: [] })   // never block the form
+  }
+})
+
+// GET /api/models?year=&make= — the model names MarketCheck lists for this
+// year and make, so the picker's choice is exactly what the price search
+// expects. Empty list → the client falls back to NHTSA's names.
+app.get('/api/models', strictLimiter, async (req, res) => {
+  const year = (req.query.year || '').toString().trim()
+  const make = (req.query.make || '').toString().trim()
+  if (!/^\d{4}$/.test(year) || !make || make.length > 40) return res.status(400).json({ error: 'year and make required' })
+  try {
+    const models = await mcModelsFor(year, make)
+    if (!models) return res.json({ success: true, models: [], known: false })
+    // Hide a bare base name ("Civic") when its body styles are listed
+    // separately; the body-style names are what sellers recognise.
+    const names = models.map(m => m.name)
+    const shown = names.filter(n => !names.some(o => o !== n && mcBodyFamily([{ name: o }], n).length))
+    shown.sort((a, b) => a.localeCompare(b, 'en', { numeric: true }))
+    res.json({ success: true, models: shown, known: true })
+  } catch (err) {
+    console.error('models error:', err.message)
+    res.json({ success: true, models: [], known: false })
   }
 })
 
@@ -591,6 +602,16 @@ app.get('/api/vin/:vin', strictLimiter, async (req, res) => {
         if (neo.msrp) decoded._msrp = neo.msrp
       }
     } catch (e) { /* NeoVIN optional — NHTSA result still returned */ }
+
+    // Show MarketCheck's name for the model ("Civic Sedan", not "Civic") so
+    // the trim list and the comp search line up with what the form shows.
+    try {
+      const rm = await resolveMcModel(decoded.year, decoded.make, decoded.model, decoded.bodyType)
+      if (rm.display && rm.display !== decoded.model) {
+        decoded._nhtsaModel = decoded.model
+        decoded.model = rm.display
+      }
+    } catch { /* keep NHTSA's name */ }
 
     res.json({ success: true, data: decoded })
   } catch (err) {
@@ -723,7 +744,7 @@ function logAccess(req, action, { subject, subjectId, detail } = {}) {
     `INSERT INTO access_log(dealer_key, actor, actor_id, action, subject, subject_id, detail, ip)
      VALUES($1,$2,$3,$4,$5,$6,$7,$8)`,
     [DEALER_KEY, actor, req.clerkUserId || '', action, subject || '', String(subjectId || ''),
-     detail ? JSON.stringify(detail) : null, (req.ip || '').slice(0, 45)]
+     detail ? JSON.stringify(detail) : null, clientIp(req).slice(0, 45)]
   ).catch(e => console.error('access log:', e.message))
 }
 
@@ -1251,6 +1272,7 @@ function photoAttachments(photos) {
 // we'll be in touch, reply if anything changed.
 const looksLikeEmail = v => typeof v === 'string' && /^[^\s@<>]+@[^\s@<>]+\.[^\s@<>]+$/.test(v)
 function sellerAutoReplyText(s) {
+  const money = n => (n || n === 0) ? '$' + Number(n).toLocaleString('en-CA') : ''
   const first = String(s.customerName || '').trim().split(/\s+/)[0] || 'there'
   const car = s.vehicle ? `your ${s.vehicle}` : 'your car'
   const lines = [
@@ -1260,9 +1282,11 @@ function sellerAutoReplyText(s) {
     '',
     s.withheld
       ? 'Your car needs a closer look before we put a number on it, so someone from our team will contact you to go over it.'
-      : `The estimate on your screen was ${s.customerShown}. It's based on similar cars listed near you, and we confirm the final number after a quick look at the car.`,
+      : s.offerRange
+        ? `Your estimate was ${money(s.offerRange.low)} to ${money(s.offerRange.high)}. ${money(s.offerRange.low)} is our starting offer, and it can go up after a quick inspection and a call with us. It's based on similar cars listed near you.`
+        : `The estimate on your screen was ${money(s.offer)}. It's based on similar cars listed near you, and we confirm the final number after a quick look at the car.`,
     '',
-    "Next, we'll contact you to confirm a few details and arrange a quick inspection. The estimate is free and there's no obligation to sell.",
+    "Next, we'll contact you to confirm a few details and arrange a quick inspection. Pickup is free anywhere in the GTA, and we pay by cheque the same day. The estimate is free and there's no obligation to sell.",
     '',
     "If anything has changed, like the mileage, damage or a loan on the car, just reply to this email.",
     '',
@@ -1340,6 +1364,181 @@ async function mcErrorMessage(r) {
   return `MarketCheck HTTP ${r.status}${detail ? ` — ${detail}` : ''}`
 }
 
+// ── MarketCheck's own model and trim names ───────────────────────────
+// NHTSA calls a 2019 Civic "Civic". MarketCheck lists the same car as
+// "Civic Sedan", "Civic Hatchback" or "Civic Coupe", and its model filter is an
+// exact match: searching "Civic" near Toronto found 1 car where 167 were
+// listed, so the TradeLane estimate was withheld. The fix is to use
+// MarketCheck's names everywhere: the model picker shows them, the VIN decode
+// maps to them, and the price search sends them.
+//
+// The names are learned with one facet call per year+make (models) and one per
+// year+make+model (trims), and kept for good: a past model year's lineup and
+// trim ladder never change. An empty answer is retried after a day. Live
+// lookups stop at the same 80% budget line as leads, and at a daily cap, so a
+// script hammering the public endpoints can't drain the quota.
+const MC_BODY_SUFFIX = /^(sedan|hatchback|hatch|coupe|convertible|cabriolet|wagon|sportback|roadster|[2-5][- ]?door)$/i
+const FACET_EMPTY_RETRY_HOURS = 24
+const FACET_DAILY_CAP = Number(process.env.FACET_DAILY_CAP || 40)
+const facetDay = { day: '', count: 0 }
+const facetInflight = new Map()
+
+async function readFacetCache(key) {
+  if (!pool) return null
+  try {
+    const r = await pool.query(`SELECT market, cached_at FROM market_cache WHERE cache_key=$1`, [key])
+    const row = r.rows[0]
+    if (!row) return null
+    const m = row.market || {}
+    if (m.empty && Date.now() - new Date(row.cached_at).getTime() > FACET_EMPTY_RETRY_HOURS * 3600e3) return null
+    return m
+  } catch { return null }
+}
+async function writeFacetCache(key, value) {
+  if (!pool) return
+  try {
+    await pool.query(
+      `INSERT INTO market_cache(cache_key, market, cached_at) VALUES($1,$2,now())
+       ON CONFLICT (cache_key) DO UPDATE SET market=$2, cached_at=now()`,
+      [key, JSON.stringify(value)]
+    )
+  } catch {}
+}
+// May this request spend a live facet call? Same reserve as the lead path,
+// plus a per-day ceiling (each distinct year+make or model costs one call
+// once, so 40 a day is far more than real traffic needs).
+async function facetCallAllowed() {
+  const today = new Date().toISOString().slice(0, 10)
+  if (facetDay.day !== today) { facetDay.day = today; facetDay.count = 0 }
+  if (facetDay.count >= FACET_DAILY_CAP) {
+    console.warn(`facet lookup GATED (daily cap ${FACET_DAILY_CAP})`)
+    return false
+  }
+  const used = await mcCallsThisMonth()
+  if (used >= Math.floor(MC_MONTHLY_BUDGET * MC_LEAD_CUTOFF_PCT)) {
+    console.warn(`facet lookup GATED (budget): ${used}/${MC_MONTHLY_BUDGET}`)
+    return false
+  }
+  facetDay.count++
+  return true
+}
+// Two visitors picking the same make at once share one call.
+function facetOnce(key, fn) {
+  if (facetInflight.has(key)) return facetInflight.get(key)
+  const p = fn().finally(() => facetInflight.delete(key))
+  facetInflight.set(key, p)
+  return p
+}
+async function mcFacet(params, facet) {
+  const q = new URLSearchParams({
+    api_key: MARKETCHECK_API_KEY, country: 'CA', car_type: 'used', rows: '1',
+    facets: `${facet}|0|100|1`, ...params,
+  })
+  const r = await mcFetch(`${MC_HOST}/search/car/active?${q.toString()}`)
+  if (!r.ok) throw new Error(await mcErrorMessage(r))
+  const d = await r.json()
+  return ((d.facets && d.facets[facet]) || [])
+    .filter(f => f && f.item)
+    .map(f => ({ name: String(f.item), count: Number(f.count) || 0 }))
+}
+
+// [{ name, count }] most-listed first, or null when it can't be learned now.
+async function mcModelsFor(year, make) {
+  const y = String(year || '').trim()
+  const mk = String(make || '').trim()
+  if (!/^\d{4}$/.test(y) || !mk || mk.length > 40 || !MARKETCHECK_API_KEY) return null
+  const key = `models|${y}|${mk}`.toLowerCase()
+  const hit = await readFacetCache(key)
+  if (hit) return hit.models || []
+  return facetOnce(key, async () => {
+    if (!(await facetCallAllowed())) return null
+    try {
+      const models = await mcFacet({ year: y, make: mk }, 'model')
+      await writeFacetCache(key, models.length ? { models } : { models: [], empty: true })
+      return models
+    } catch (e) { console.error('models facet error:', e.message); return null }
+  })
+}
+
+// The MarketCheck models that are this model in another body style:
+// "Civic" → Civic Sedan, Civic Hatchback, Civic Coupe (and plain Civic).
+// Only body-style suffixes count, so "Santa Fe" never pulls in "Santa Fe Sport"
+// and "Range Rover" never pulls in "Range Rover Velar".
+function mcBodyFamily(models, model) {
+  const m = String(model || '').toLowerCase().trim()
+  if (!m) return []
+  return (models || []).filter(x => {
+    const n = x.name.toLowerCase()
+    if (n === m) return true
+    if (!n.startsWith(m + ' ')) return false
+    return MC_BODY_SUFFIX.test(n.slice(m.length + 1).trim())
+  })
+}
+function bodyPattern(bodyType) {
+  const b = String(bodyType || '').toLowerCase()
+  if (/hatch|liftback/.test(b)) return /hatch/
+  if (/sedan|saloon/.test(b)) return /sedan/
+  if (/coupe/.test(b)) return /coupe/
+  if (/convertible|cabrio/.test(b)) return /convertible|cabriolet/
+  if (/wagon/.test(b)) return /wagon/
+  return null
+}
+// Pure: { search, display }. `search` may join several names with commas,
+// which MarketCheck's model filter accepts; `display` is one name for a form.
+function pickMcModel(models, model, bodyType) {
+  const raw = String(model || '').trim()
+  const same = { search: raw, display: raw }
+  if (!raw || raw.includes(',') || !models || !models.length) return same
+  const fam = mcBodyFamily(models, raw)
+  if (!fam.length) {
+    // Case or spacing differs ("CR-V" vs "CR V") but it's the same name.
+    const norm = s => s.toLowerCase().replace(/[^a-z0-9]/g, '')
+    const loose = models.find(x => norm(x.name) === norm(raw))
+    return loose ? { search: loose.name, display: loose.name } : same
+  }
+  if (fam.length === 1) return { search: fam[0].name, display: fam[0].name }
+  const re = bodyPattern(bodyType)
+  if (re) {
+    const hit = fam
+      .filter(x => re.test(x.name.toLowerCase().slice(raw.length)))
+      .sort((a, b) => b.count - a.count)[0]
+    if (hit) return { search: hit.name, display: hit.name }
+  }
+  // Body style unknown: search the whole family so nothing is missed. The
+  // form keeps the name it was given, since no one name is right.
+  return { search: fam.map(x => x.name).join(','), display: raw }
+}
+async function resolveMcModel(year, make, model, bodyType) {
+  const raw = String(model || '').trim()
+  if (!raw || raw.includes(',')) return { search: raw, display: raw }
+  const models = await mcModelsFor(year, make)
+  return pickMcModel(models, raw, bodyType)
+}
+
+// [trim names] most-listed first, or null when it can't be learned now.
+// `allowLive` is false when the caller hasn't shown this is a real model.
+async function mcTrimsFor(year, make, model, { allowLive = true } = {}) {
+  const y = String(year || '').trim()
+  const mk = String(make || '').trim()
+  const md = String(model || '').trim()
+  if (!mk || !md || !MARKETCHECK_API_KEY) return null
+  const key = `trims|${y}|${mk}|${md}`.toLowerCase()
+  const hit = await readFacetCache(key)
+  if (hit) return hit.trims || []
+  if (!allowLive) return null
+  return facetOnce(key, async () => {
+    const { search } = await resolveMcModel(y, mk, md, '')
+    if (!(await facetCallAllowed())) return null
+    try {
+      const params = { make: mk, model: search || md }
+      if (/^\d{4}$/.test(y)) params.year = y
+      const trims = (await mcFacet(params, 'trim')).map(t => t.name)
+      await writeFacetCache(key, trims.length ? { trims } : { trims: [], empty: true })
+      return trims
+    } catch (e) { console.error('trims facet error:', e.message); return null }
+  })
+}
+
 // Minimal FSA→lat/long resolver. MarketCheck searches by lat/long + radius; the
 // customer's FSA (first 3 of postal) is enough to anchor the local market.
 // A few high-value GTA FSAs are pinned precisely; else a province-letter bucket;
@@ -1393,6 +1592,7 @@ async function decodeVinNHTSA(vin) {
       model: v.Model || '',
       trim: v.Trim || v.Series || '',
       drivetrain,
+      bodyType: v.BodyClass || '',
       source: 'nhtsa',
       v: DECODE_VERSION,
     }
@@ -1568,6 +1768,7 @@ async function decodeVinNeoVIN(vin) {
       trim: v.trim || '',
       drivetrain: dt || '',
       powertrain: v.powertrain_type || '',
+      bodyType: v.body_type || '',
       source: 'neovin',
       v: DECODE_VERSION,
     }
@@ -1606,7 +1807,7 @@ async function decodeVinCached(vin) {
 // Back-compat shim: the MarketCheck fetch used decodeVinYMMT for YMMT only.
 async function decodeVinYMMT(vin) { return decodeVinCached(vin) }
 
-async function fetchListingsMarketCheck({ vin, specId, match, status, postal, radius, callerTrim, callerDrive, callerModel }) {
+async function fetchListingsMarketCheck({ vin, specId, match, status, postal, radius, callerTrim, callerDrive, callerModel, yearRange, kmRange, noRetry }) {
   let specModelFallback = ''
   if (!MARKETCHECK_API_KEY) throw new Error('MARKETCHECK_API_KEY not set')
   const isSold = status === 'dropped'
@@ -1651,7 +1852,8 @@ async function fetchListingsMarketCheck({ vin, specId, match, status, postal, ra
     if (dec && dec.make && dec.model) {
       if (dec.year) params.set('year', String(dec.year))
       params.set('make', dec.make)
-      params.set('model', dec.model)
+      const rm = await resolveMcModel(dec.year, dec.make, dec.model, dec.bodyType)
+      params.set('model', rm.search || dec.model)
       if (match === 'trim') {
         // Trim: prefer caller-supplied (frontend decode) else NeoVIN's.
         const trim = (callerTrim || dec.trim || '').trim()
@@ -1696,8 +1898,11 @@ async function fetchListingsMarketCheck({ vin, specId, match, status, postal, ra
       const rawModel = (callerModel || '').trim()
 
       if (rawModel) {
-        // Caller gave us the real model string — no reconstruction needed.
-        params.set('model', rawModel)
+        // Caller gave us the real model string — no reconstruction needed,
+        // apart from mapping an NHTSA name to MarketCheck's ("Civic" → the
+        // Civic body styles).
+        const rm = await resolveMcModel(yr, deSlug(mk), rawModel, '')
+        params.set('model', rm.search || rawModel)
         specModelFallback = ''
       } else {
         // buildSpecId appends the trim as a further segment, so a Range Rover
@@ -1707,7 +1912,8 @@ async function fetchListingsMarketCheck({ vin, specId, match, status, postal, ra
         // the make; anything beyond it is trim. That's right for multi-word
         // models too, because the fallback below tries the longer reading when
         // the short one finds nothing.
-        params.set('model', deSlug(rest[0]))
+        const rm = await resolveMcModel(yr, deSlug(mk), deSlug(rest[0]), '')
+        params.set('model', rm.search || deSlug(rest[0]))
         specModelFallback = rest.length > 1 ? deSlug(rest.join(' ')) : ''
         // A trim encoded in the spec still narrows the search when we want it.
         if (!trimPart && rest.length > 1 && match === 'trim') {
@@ -1722,6 +1928,15 @@ async function fetchListingsMarketCheck({ vin, specId, match, status, postal, ra
     // Neither a VIN nor a spec: refuse rather than return every used car in
     // Canada, which is what an unfiltered search does.
     throw new Error('No vehicle specified for market search')
+  }
+  // Neighbour-year lookups (getNeighbourComps): a span of model years, limited
+  // to a km window, in one call. MarketCheck's odometer filter is in miles.
+  if (Array.isArray(yearRange) && yearRange.length === 2) {
+    params.delete('year')
+    params.set('year_range', `${yearRange[0]}-${yearRange[1]}`)
+  }
+  if (Array.isArray(kmRange) && kmRange.length === 2) {
+    params.set('miles_range', `${Math.max(0, Math.round(kmRange[0] / 1.609344))}-${Math.round(kmRange[1] / 1.609344)}`)
   }
   const url = `${base}?${params.toString()}`
   const r = await mcFetch(url)
@@ -1740,7 +1955,7 @@ async function fetchListingsMarketCheck({ vin, specId, match, status, postal, ra
 
   // Hyphenated model names are ambiguous once slugged (see deSlug above), so a
   // zero-result spec search retries with the other reading before giving up.
-  if (!listings.length && specId) {
+  if (!listings.length && specId && !noRetry) {
     // Retry in order of decreasing specificity. A spec id can't tell us where
     // the model ends and the trim begins, so rather than guess once and return
     // nothing, try each reading and take the first that finds real listings.
@@ -2314,23 +2529,33 @@ app.get('/api/market-by-spec', strictLimiter, async (req, res) => {
     return res.status(400).json({ error: 'Market data API key not configured.' })
   }
 
+  const callerModel = (req.query.model || '').toString().trim()
+  // Same cache as the VIN route. Without it, every open of a no-VIN appraisal
+  // re-bought the same comps (2+ calls each time).
+  const mktKey = `mkt|${MARKET_SHAPE_VERSION}|spec:${specId}|${callerModel.toLowerCase()}|${postal.toUpperCase().replace(/\s+/g, '').slice(0, 3)}|${radius}`
+  if (!/^(1|true)$/i.test(String(req.query.refresh || ''))) {
+    const cached = await getCachedMarket(mktKey)
+    if (cached) return res.json({ ...cached, meta: { ...(cached.meta || {}), cached: true } })
+  }
+
   try {
     let active = [], dropped = []
     ;[active, dropped] = await Promise.all([
-      fetchListings({ specId, status: 'active', postal, radius, callerModel: (req.query.model || '').toString().trim() }),
-      fetchListings({ specId, status: 'dropped', postal, radius, historyDays, callerModel: (req.query.model || '').toString().trim() }),
+      fetchListings({ specId, status: 'active', postal, radius, callerModel }),
+      fetchListings({ specId, status: 'dropped', postal, radius, historyDays, callerModel }),
     ])
-    // History widening if sparse.
+    // History widening if sparse. (This call used to drop callerModel, so it
+    // searched a reconstructed model name and found a different car set.)
     let historyWidened = false
     for (const step of [180, 365]) {
       if (active.length + dropped.length >= MIN_COMPS) break
       if (step <= historyDays) continue
       historyDays = step; historyWidened = true
-      dropped = await fetchListings({ specId, status: 'dropped', postal, radius, historyDays })
+      dropped = await fetchListings({ specId, status: 'dropped', postal, radius, historyDays, callerModel })
     }
     // spec_id is already trim-precise; match label reflects whether a trim was given.
     const match = specId.split('_').length >= 4 ? 'trim' : 'model'
-    await buildMarketResponse(active, dropped, { req, radius, match, widened: false, historyWidened, historyDays }, res)
+    await buildMarketResponse(active, dropped, { req, radius, match, widened: false, historyWidened, historyDays, cacheKey: mktKey }, res)
   } catch (err) {
     console.error('VinAudit spec market error:', err.message)
     res.status(500).json({ error: 'Market data failed: ' + err.message })
@@ -2459,15 +2684,30 @@ function marketCacheKey({ vin, specId, postal }) {
   // of intent — old-shape payloads kept serving for up to 24h after a bump.
   return `${MARKET_SHAPE_VERSION}|${subject}|${fsa}`
 }
+// A thin result (too few comps to price) is kept for a day, not 30: new
+// listings arrive daily, and a customer re-checking tomorrow should get a
+// fresh look instead of the same "limited market" answer for a month.
+const THIN_MARKET_COMPS = 6
+const THIN_MARKET_TTL_HOURS = Number(process.env.THIN_MARKET_TTL_HOURS || 24)
+function marketCompCount(m) {
+  if (!m) return 0
+  if (m.found === false) return 0
+  const n = m.compCount ?? m.activeComps ?? (m.meta && m.meta.activeCount)
+  return Number(n) || 0
+}
 async function getCachedMarket(key) {
   if (!pool) return null
   try {
     const r = await pool.query(
-      `SELECT market FROM market_cache
+      `SELECT market, cached_at FROM market_cache
        WHERE cache_key = $1 AND cached_at > now() - interval '${MARKET_CACHE_TTL_HOURS} hours'`,
       [key]
     )
-    return r.rows[0]?.market || null
+    const row = r.rows[0]
+    if (!row || !row.market) return null
+    if (marketCompCount(row.market) < THIN_MARKET_COMPS &&
+        Date.now() - new Date(row.cached_at).getTime() > THIN_MARKET_TTL_HOURS * 3600e3) return null
+    return row.market
   } catch (e) { console.error('getCachedMarket error:', e.message); return null }
 }
 async function setCachedMarket(key, market) {
@@ -2528,6 +2768,87 @@ function recordLeadLookup(ip, vehicleKey) {
   if (!pool || !ip) return
   pool.query(`INSERT INTO lead_vehicle_lookups (ip, vehicle_key) VALUES ($1, $2)`, [ip, vehicleKey]).catch(() => {})
 }
+
+// ── Neighbour model years ─────────────────────────────────────────────
+// When the appraised car's km is far from every listing (fewer than 3 within
+// 25,000 km — see needsNeighbourComps), pull the model year either side,
+// limited to a km window around the car, and translate them to its year. The
+// year step is measured from the two sets themselves (they share the km
+// window); YEAR_STEP_PCT is the fallback when one side is thin.
+//
+// Cost: 1 MarketCheck call (year −1 to +1 in one search), no retries. Cached like any
+// market lookup (30 days, or 1 day when thin) per car, area and 10,000 km
+// band, so a repeat or a small km correction is free. Refused past the same
+// monthly budget line as lead lookups.
+const NEIGHBOUR_KM_WINDOW = 35000
+const YEAR_STEP_DEFAULT = Number(process.env.YEAR_STEP_PCT || 0.08)
+async function getNeighbourComps({ year, make, model, trim = '', postal, km, allowFetch = true }) {
+  const y = Number(year), k = Number(km)
+  if (MARKET_PROVIDER === 'vinaudit' || !MARKETCHECK_API_KEY) return null
+  if (!(y > 1980) || !make || !model || !(k > 0)) return null
+  const fsa = (postal || '').toString().toUpperCase().replace(/\s+/g, '').slice(0, 3)
+  const bucket = Math.round(k / 10000)
+  const key = `nbr|${MARKET_SHAPE_VERSION}|${y}|${make}|${model}|${trim}|${fsa}|${bucket}`.toLowerCase()
+  const cached = await getCachedMarket(key)
+  if (cached) return { ...cached, _cached: true }
+  if (!allowFetch) return null
+  const used = await mcCallsThisMonth()
+  if (used >= Math.floor(MC_MONTHLY_BUDGET * MC_LEAD_CUTOFF_PCT)) {
+    console.warn(`neighbour lookup GATED (budget): ${used}/${MC_MONTHLY_BUDGET}`)
+    return null
+  }
+  const center = bucket * 10000
+  const kmRange = [Math.max(0, center - NEIGHBOUR_KM_WINDOW), center + NEIGHBOUR_KM_WINDOW]
+  const subjectTrim = normalizeTrim(trim)
+  let older = [], newer = []
+  try {
+    // One call covers both neighbour years; the subject's own year is left
+    // out, since it's already in the main comp set.
+    const specId = [y, make, model].map(x => String(x).toLowerCase().replace(/\s+/g, '-')).join('_')
+    const raw = await fetchListingsMarketCheck({ specId, status: 'active', postal, radius: 160, callerModel: model, yearRange: [y - 1, y + 1], kmRange, noRetry: true })
+    let comps = buildComps(dedupeByVin(raw)).filter(c => c.status !== 'dropped' && Number.isFinite(c.mileage))
+    if (subjectTrim) {
+      const same = comps.filter(c => {
+        const ct = normalizeTrim(`${c.trim || ''} ${c.title || ''}`)
+        return !ct || trimContains(ct, subjectTrim)
+      })
+      if (same.length >= 3) comps = same
+    }
+    const light = c => ({ price: c.price, mileage: c.mileage, trim: c.trim || '', year: Number(c.year) })
+    older = filterPriceOutliers(comps.filter(c => Number(c.year) === y - 1)).map(light)
+    newer = filterPriceOutliers(comps.filter(c => Number(c.year) === y + 1)).map(light)
+  } catch (e) {
+    console.error('neighbour comps error:', e.message)
+  }
+  const step = yearStepFrom(older, newer, YEAR_STEP_DEFAULT)
+  const comps = adjustNeighbourComps(older, newer, step.pct)
+  const out = {
+    compCount: comps.length, comps,
+    meta: { yearStepPct: step.pct, yearStepMeasured: step.measured, kmRange, olderCount: older.length, newerCount: newer.length, fetchedAt: new Date().toISOString() },
+  }
+  setCachedMarket(key, out).catch(() => {})
+  return out
+}
+
+// GET /api/market-nearby?year=&make=&model=&trim=&postal=&km= — neighbour-year
+// listings for the appraisal page. The page only asks when needsNeighbourComps
+// says the km is far from the listings.
+app.get('/api/market-nearby', strictLimiter, async (req, res) => {
+  const q = k => (req.query[k] || '').toString().trim()
+  const year = q('year'), make = q('make').slice(0, 40), model = q('model').slice(0, 60)
+  const trim = q('trim').slice(0, 60), postal = q('postal').slice(0, 10), km = Number(q('km'))
+  if (!/^\d{4}$/.test(year) || !make || !model || !(km > 0)) {
+    return res.status(400).json({ error: 'year, make, model and km required' })
+  }
+  try {
+    const r = await getNeighbourComps({ year, make, model, trim, postal, km })
+    if (!r) return res.json({ success: true, comps: [], skipped: true })
+    res.json({ success: true, comps: r.comps, meta: r.meta, cached: !!r._cached })
+  } catch (e) {
+    console.error('market-nearby error:', e.message)
+    res.json({ success: true, comps: [] })   // never block the appraisal
+  }
+})
 
 async function marketForLead(args) {
   const key = marketCacheKey(args)
@@ -2604,9 +2925,13 @@ async function marketForLeadRaw({ vin, specId, postal, callerModel }) {
   const stats = computeMarketFromComps(activeComps)
   if (!stats) return null
   const mds = marketDaySupply(activeComps.length, soldComps.length, 45)
-  // Return lightweight comps (price+mileage only) so the shared brain can run
-  // the price↔km regression. Cached in market_cache alongside mid/mds.
-  const comps = activeComps.map(c => ({ price: c.price, mileage: c.mileage }))
+  // Return lightweight comps (price+mileage only) so the shared brain can fit
+  // the price↔km curve. Recent sold listings ride along marked 'dropped': they
+  // never count as active, but they nudge the price near the car's km.
+  const comps = [
+    ...activeComps.map(c => ({ price: c.price, mileage: c.mileage })),
+    ...soldComps.map(c => ({ price: c.price, mileage: c.mileage, status: 'dropped' })),
+  ]
   return { mid: stats.mid, mds, compCount: activeComps.length, comps }
 }
 
@@ -2664,6 +2989,7 @@ app.post('/api/leads', leadSubmitLimiter, async (req, res) => {
     // abuse gates. A gated lead flows into the specialist path below — the
     // customer is captured, just without an instant number.
     let market = null
+    let neighbourComps = null
     const specId = !vin
       ? [year, make, model, trim].filter(Boolean).map(s => s.toLowerCase().replace(/\s+/g, '-')).join('_')
       : null
@@ -2674,12 +3000,21 @@ app.post('/api/leads', leadSubmitLimiter, async (req, res) => {
       if (cachedMkt) {
         market = cachedMkt
       } else {
-        const gate = await leadLookupGate({ ip: req.ip, vehicleKey })
+        const gate = await leadLookupGate({ ip: clientIp(req), vehicleKey })
         if (gate.allowed) {
           market = await marketForLead(mArgs)
-          recordLeadLookup(req.ip, vehicleKey)
+          recordLeadLookup(clientIp(req), vehicleKey)
         }
         // gate refused → market stays null → noMarket → specialist follow-up.
+      }
+      // Car's km far from every listing → neighbour model years (1 call,
+      // cached). Same gates as the market lookup; the same vehicle key never
+      // adds to the per-IP count.
+      const odoKm = Math.round(Number(b.odometer) || 0)
+      if (market && market.mid && odoKm > 0 && needsNeighbourComps(market.comps, odoKm)) {
+        const g = await leadLookupGate({ ip: clientIp(req), vehicleKey })
+        const nb = await getNeighbourComps({ year, make, model, trim, postal, km: odoKm, allowFetch: g.allowed })
+        if (nb && Array.isArray(nb.comps) && nb.comps.length) neighbourComps = nb.comps
       }
     } catch (e) { console.error('lead market error:', e.message) }
 
@@ -2691,7 +3026,7 @@ app.post('/api/leads', leadSubmitLimiter, async (req, res) => {
 
     // Suggested buy (only when we have market data).
     const sb = noMarket ? null : computeSuggestedBuy(
-      { marketMid: market.mid, marketDaysSupply: market.mds, make, comps: market.comps, odometer },
+      { marketMid: market.mid, marketDaysSupply: market.mds, make, comps: market.comps, extraComps: neighbourComps, odometer },
       WIDGET_DEALER
     )
 
@@ -2718,22 +3053,27 @@ app.post('/api/leads', leadSubmitLimiter, async (req, res) => {
     const withhold = thinMarket || extremeKm
     let customerMessage
     if (extremeKm) {
-      customerMessage = "Because of your vehicle's mileage, we want a specialist to confirm an accurate offer for you. Someone will be in touch shortly."
+      customerMessage = "Because of your vehicle's mileage, we want a specialist to confirm an accurate offer for you. They'll contact you using the details you gave us."
     } else if (thinMarket) {
-      customerMessage = "The market for your vehicle is limited right now, so we want a specialist to give you an accurate offer. Someone will be in touch shortly."
+      customerMessage = "The market for your vehicle is limited right now, so we want a specialist to give you an accurate offer. They'll contact you using the details you gave us."
     }
-    // On LOW-confidence offers (data's a bit thin but km is normal) we present a
-    // ±3% RANGE instead of a single number — honest about the uncertainty without
-    // killing the lead. High/Medium confidence show the precise number.
+    // Every shown offer is a RANGE that starts at our number: the low end is
+    // what we'd pay, the high end leaves room (OFFER_RANGE_PCT, default 4%) to
+    // give a little on the call. Sellers who like to negotiate get somewhere to
+    // push; sellers who don't take the starting number. The low end never goes
+    // above the computed offer.
+    const OFFER_RANGE_PCT = Number(process.env.OFFER_RANGE_PCT || 0.04)
     let offerRange = null
-    if (!withhold && confidence === 'Low' && offer > 0) {
-      offerRange = { low: Math.round(offer * 0.97), high: Math.round(offer * 1.03) }
+    if (!withhold && offer > 0) {
+      const low = Math.floor(offer / 100) * 100
+      const high = Math.max(low + 100, Math.round((offer * (1 + OFFER_RANGE_PCT)) / 100) * 100)
+      offerRange = { low, high }
     }
     // One string describing the customer's screen, for the email and the logs.
     const customerShown = withhold
       ? 'No number shown — specialist follow-up'
       : offerRange
-        ? `${fmtMoney(offerRange.low)} – ${fmtMoney(offerRange.high)} (range, low confidence)`
+        ? `${fmtMoney(offerRange.low)} – ${fmtMoney(offerRange.high)} (range; ${fmtMoney(offerRange.low)} is the starting offer${confidence === 'Low' ? ', low confidence' : ''})`
         : fmtMoney(offer)
 
     // Customer-reported detail — appraiser context only, does NOT affect the offer.
@@ -2935,10 +3275,13 @@ app.post('/api/leads', leadSubmitLimiter, async (req, res) => {
       extremeKm,
       withheld: withhold,
       confidence,
-      // When a gate trips → no number (specialist message). Low confidence → a
-      // ±3% range. Otherwise → a single precise offer.
+      // When a gate trips → no number (specialist message). Otherwise a range
+      // whose low end is the starting offer (see OFFER_RANGE_PCT).
       offer: withhold ? null : (offerRange ? null : offer),
       offerRange,
+      // How many similar cars for sale the number rests on, for the proof line.
+      compCount: withhold ? null : (Number(market?.compCount) || null),
+      radiusKm: 160,
       message: customerMessage,
       vehicle: { year, make, model, trim, vin: vin || null },
     })

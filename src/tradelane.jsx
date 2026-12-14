@@ -183,7 +183,7 @@ function Hero() {
             fontSize: 13.5, color: 'rgba(255,255,255,0.55)',
             borderTop: '1px solid rgba(255,255,255,0.14)', paddingTop: 18,
           }}>
-            Takes about a minute · Free · No obligation
+            Takes about a minute · No obligation · Free GTA pickup · Paid same day by cheque
           </div>
         </div>
 
@@ -201,6 +201,10 @@ function Hero() {
               footer: '',
               privacyUrl: '/privacy',
               shortForm: true,
+              phoneNote: 'Only used to contact you about your car. We never sell or share it.',
+              haggleLine: 'Got a better offer somewhere else? Tell us on the call.',
+              perks: ['Free pickup anywhere in the GTA', 'Same-day payment by cheque'],
+              resultFollowUp: "We've received your details. We'll contact you to confirm a few things and set up a quick inspection.",
             }} />
           </div>
         </div>
@@ -213,7 +217,7 @@ function HowItWorks() {
   const steps = [
     { n: '1', t: 'Tell us about your car', d: 'Enter your VIN or vehicle details and a few quick facts. Takes about a minute.' },
     { n: '2', t: 'Get a real estimate', d: 'We check the live market for cars like yours and show you a fair number — or have a specialist follow up.' },
-    { n: '3', t: "We make selling simple", d: "Like the estimate? We'll handle the details and make buying your car painless." },
+    { n: '3', t: "We make selling simple", d: "Like the number? We pick your car up for free anywhere in the GTA and pay you by cheque the same day." },
   ]
   return (
     <section style={{ padding: '60px 20px', background: C.bg }} id="how">
@@ -223,7 +227,7 @@ function HowItWorks() {
           color: C.navy, letterSpacing: -0.6, marginBottom: 8,
         }}>How it works</h2>
         <p style={{ textAlign: 'center', color: C.textMid, fontSize: 16, marginBottom: 40 }}>
-          Three simple steps. No haggling games.
+          Three simple steps.
         </p>
         <div style={{
           display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(260px, 1fr))', gap: 20,
@@ -272,11 +276,11 @@ function FAQ() {
     },
     {
       q: 'Which areas do you buy cars in?',
-      a: `We buy cars across Toronto and the GTA, including Mississauga, Brampton, Vaughan, Markham, Richmond Hill and Oakville. If you're just outside those areas, send your details anyway and we'll tell you if we can help.`,
+      a: `We buy cars across Toronto and the GTA, including Mississauga, Brampton, Vaughan, Markham, Richmond Hill and Oakville. Pickup is free anywhere in the GTA. If you're just outside those areas, send your details anyway and we'll tell you if we can help.`,
     },
     {
       q: 'How long does the whole thing take?',
-      a: `The estimate takes about a minute. If you decide to go ahead, an inspection is usually 30 to 45 minutes, and payment is typically same or next business day once the paperwork is signed and any lien is cleared.`,
+      a: `The estimate takes about a minute. If you decide to go ahead, an inspection is usually 30 to 45 minutes, and you're paid by cheque the same day the paperwork is signed. If there's a loan on the car, we pay your lender directly.`,
     },
   ]
   const [open, setOpen] = React.useState(0)
@@ -332,7 +336,7 @@ function QuoteSection() {
           Ready for your number?
         </h2>
         <p style={{ color: C.textMid, fontSize: 16, margin: '0 0 22px', lineHeight: 1.55 }}>
-          A few quick questions. Only your name and a way to reach you are required.
+          A few quick questions about your car, then where to send your number.
         </p>
         <button onClick={scrollToQuote} style={{
           background: C.teal, color: C.navyDeep, border: 'none', borderRadius: 10,
