@@ -406,7 +406,7 @@ function Footer() {
         <div style={{ fontSize: 13, lineHeight: 1.6 }}>
           © {new Date().getFullYear()} TradeLane · We buy cars from local owners.<br />
           Estimates are not a binding offer and may be adjusted after a vehicle inspection.<br />
-          <a href="/privacy" style={{ color: C.tealLight }}>Privacy Policy</a>
+          Questions? <a href="mailto:sell@tradelane.ca" style={{ color: C.tealLight }}>sell@tradelane.ca</a> · <a href="/privacy" style={{ color: C.tealLight }}>Privacy Policy</a>
         </div>
       </div>
     </footer>

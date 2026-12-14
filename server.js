@@ -4,6 +4,7 @@ import cors from 'cors'
 import helmet from 'helmet'
 import rateLimit from 'express-rate-limit'
 import fetch from 'node-fetch'
+import nodemailer from 'nodemailer'
 import { readFileSync } from 'fs'
 import pg from 'pg'
 import { computeSuggestedBuy, confidenceFrom, accidentDeduction } from './shared/suggestedBuy.js'
@@ -1178,6 +1179,57 @@ const MARKETCHECK_API_KEY = process.env.MARKETCHECK_API_KEY || ''
 // Google Apps Script web-app URL that emails the team when a lead arrives.
 // Unset = no notifications, everything else unaffected.
 const LEAD_WEBHOOK_URL = process.env.LEAD_WEBHOOK_URL || ''
+
+// Lead alerts by email through Zoho (sell@tradelane.ca). Until SMTP_USER and
+// SMTP_PASS are both set, alerts keep going through LEAD_WEBHOOK_URL as before.
+// Zoho's Canadian data centre is smtp.zohocloud.ca; set SMTP_HOST if needed.
+const SMTP_HOST = process.env.SMTP_HOST || 'smtp.zoho.com'
+const SMTP_PORT = Number(process.env.SMTP_PORT || 465)
+const SMTP_USER = process.env.SMTP_USER || ''
+const SMTP_PASS = process.env.SMTP_PASS || ''
+const LEAD_ALERT_TO = process.env.LEAD_ALERT_TO || 'sell@tradelane.ca'
+const leadMailer = SMTP_USER && SMTP_PASS
+  ? nodemailer.createTransport({
+      host: SMTP_HOST, port: SMTP_PORT, secure: SMTP_PORT === 465,
+      auth: { user: SMTP_USER, pass: SMTP_PASS },
+    })
+  : null
+
+function leadEmailText(s) {
+  const money = n => (n || n === 0) ? '$' + Number(n).toLocaleString('en-CA') : ''
+  const lines = [
+    s.updated ? 'UPDATED LEAD (customer corrected details)' : 'New trade-in lead',
+    s.updated && s.changes ? 'Changes: ' + s.changes : '',
+    '',
+    'Vehicle: ' + (s.vehicle || ''),
+    s.vin ? 'VIN: ' + s.vin : '',
+    s.odometer ? 'Odometer: ' + s.odometer : '',
+    '',
+    'Name: ' + (s.customerName || ''),
+    'Phone: ' + (s.customerPhone || ''),
+    'Email: ' + (s.customerEmail || ''),
+    s.postal ? 'Postal code: ' + s.postal : '',
+    '',
+    'Customer was shown: ' + (s.customerShown || ''),
+    s.withheld ? 'Offer withheld (specialist follow-up)' : (s.offer ? 'Offer: ' + money(s.offer) : ''),
+    s.marketMid ? 'Market mid (context only): ' + money(s.marketMid) : '',
+    s.confidence ? 'Confidence: ' + s.confidence + (s.thinMarket ? ' (thin market)' : '') : '',
+    '',
+    s.source ? 'Source: ' + s.source : '',
+    s.leadId ? 'Lead ID: ' + s.leadId : '',
+    'Submitted: ' + (s.submittedAt || ''),
+  ]
+  return lines.filter((l, i) => l !== '' || (i > 0 && lines[i - 1] !== '')).join('\n')
+}
+
+function photoAttachments(photos) {
+  return (photos || []).map((p, i) => {
+    const m = /^data:(image\/[a-z0-9.+-]+);base64,(.+)$/i.exec(String(p || ''))
+    if (!m) return null
+    const ext = (m[1].split('/')[1] || 'jpg').replace('jpeg', 'jpg').replace(/[^a-z0-9]/gi, '')
+    return { filename: `photo-${i + 1}.${ext}`, content: Buffer.from(m[2], 'base64'), contentType: m[1] }
+  }).filter(Boolean)
+}
 const MC_HOST = 'https://api.marketcheck.com/v2'
 // ── MarketCheck call accounting ──────────────────────────────────────
 // Every HTTP request to MarketCheck draws from the same monthly quota (500 on
@@ -2739,7 +2791,7 @@ app.post('/api/leads', leadSubmitLimiter, async (req, res) => {
     // Notify the team. A trade-in lead is only worth what it's worth if someone
     // calls quickly, and nobody watches a dashboard all day. Fire-and-forget:
     // the customer's offer must never wait on, or fail because of, an email.
-    if (LEAD_WEBHOOK_URL && (!duplicate || corrected)) {
+    if ((leadMailer || LEAD_WEBHOOK_URL) && (!duplicate || corrected)) {
       const summary = {
         leadId,
         // Corrections re-notify: the team must not keep working the old number.
@@ -2769,11 +2821,22 @@ app.post('/api/leads', leadSubmitLimiter, async (req, res) => {
         // from a phone, and the rest are waiting in the lead itself.
         photos: photos.slice(0, 4),
       }
-      fetch(LEAD_WEBHOOK_URL, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(summary),
-      }).catch(e => console.error('lead notify failed:', e.message))
+      if (leadMailer) {
+        leadMailer.sendMail({
+          from: `TradeLane Leads <${SMTP_USER}>`,
+          to: LEAD_ALERT_TO,
+          ...(summary.customerEmail ? { replyTo: summary.customerEmail } : {}),
+          subject: `${summary.updated ? 'Updated lead' : 'New lead'}: ${summary.vehicle || 'vehicle'} - ${summary.customerName || 'customer'}`,
+          text: leadEmailText(summary),
+          attachments: photoAttachments(summary.photos),
+        }).catch(e => console.error('lead email failed:', e.message))
+      } else {
+        fetch(LEAD_WEBHOOK_URL, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(summary),
+        }).catch(e => console.error('lead notify failed:', e.message))
+      }
     }
 
     res.json({
