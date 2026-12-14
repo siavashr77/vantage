@@ -3,8 +3,12 @@
   <head>
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
-    <title>TradeLane — Sell Your Car the Easy Way</title>
-    <meta name="description" content="Thinking of selling your car? Get a free, no-obligation estimate from a local team that pays fairly and makes selling simple." />
+    <title>Sell Your Car in Toronto &amp; the GTA | Free Estimate | TradeLane</title>
+    <meta name="description" content="Sell or trade in your car in Toronto and the GTA. Get a free, no-obligation estimate built from real local listings in about a minute." />
+    <!-- The same build is also reachable on the Netlify subdomains (and the
+         Vantage site ships tradelane.html). The canonical tells Google which
+         copy is the real one, so ranking signals aren't split. -->
+    <link rel="canonical" href="https://tradelane.ca/" />
     <meta name="theme-color" content="#044A7E" />
     <link rel="icon" type="image/svg+xml" href="/tradelane-logo.svg" />
 
@@ -55,6 +59,41 @@
     <meta name="twitter:title" content="What's your car actually worth?" />
     <meta name="twitter:description" content="A free estimate built from cars actually listed near you. No obligation." />
     <meta name="twitter:image" content="https://tradelane.ca/og-image.png" />
+
+    <!-- Structured data: who we are and where we buy. Deliberately names no
+         dealer; TradeLane is the only business name on the site. -->
+    <script type="application/ld+json">
+    {
+      "@context": "https://schema.org",
+      "@graph": [
+        {
+          "@type": "Organization",
+          "@id": "https://tradelane.ca/#org",
+          "name": "TradeLane",
+          "url": "https://tradelane.ca/",
+          "logo": "https://tradelane.ca/icon-512.png",
+          "email": "sell@tradelane.ca",
+          "description": "TradeLane buys used cars from owners in Toronto and the GTA, with a free estimate built from real local listings.",
+          "areaServed": [
+            { "@type": "City", "name": "Toronto" },
+            { "@type": "City", "name": "Mississauga" },
+            { "@type": "City", "name": "Brampton" },
+            { "@type": "City", "name": "Vaughan" },
+            { "@type": "City", "name": "Markham" },
+            { "@type": "City", "name": "Richmond Hill" },
+            { "@type": "City", "name": "Oakville" }
+          ]
+        },
+        {
+          "@type": "WebSite",
+          "@id": "https://tradelane.ca/#website",
+          "name": "TradeLane",
+          "url": "https://tradelane.ca/",
+          "publisher": { "@id": "https://tradelane.ca/#org" }
+        }
+      ]
+    }
+    </script>
 
     <style>
       * { box-sizing: border-box; margin: 0; padding: 0; }

@@ -1,6 +1,9 @@
 import React, { useState, useEffect, useRef, useCallback } from 'react'
 import ReactDOM from 'react-dom/client'
-import VINScanner from './VINScanner.jsx'
+// Loaded only when the customer taps "Scan my VIN". The scanner pulls in two
+// heavy libraries (barcode + OCR); most visitors type the VIN or pick their
+// car, so they shouldn't pay that download on a phone before the page is usable.
+const VINScanner = React.lazy(() => import('./VINScanner.jsx'))
 
 // ── Customer Trade-In Widget ──────────────────────────────────────────────
 // Standalone, embeddable page. Customer enters their vehicle + contact, gets an
@@ -453,6 +456,7 @@ function Widget({ branding, theme } = {}) {
   return (
     <div id="widget-root">
       {scanning && (
+        <React.Suspense fallback={null}>
         <VINScanner
           onVINDetected={v => {
             const clean = (v || '').toUpperCase().trim()
@@ -463,6 +467,7 @@ function Widget({ branding, theme } = {}) {
           }}
           onClose={() => setScanning(false)}
         />
+        </React.Suspense>
       )}
       <div style={shellStyle}>
         <div style={cardStyle}>

@@ -5,7 +5,7 @@
 // Netlify project), we replace dist/index.html with the TradeLane page so the
 // site's root serves TradeLane. The Vantage site has no SITE_TARGET, so its
 // build is untouched and its root stays the dealer app.
-import { copyFileSync, existsSync } from 'node:fs'
+import { copyFileSync, existsSync, writeFileSync } from 'node:fs'
 import { resolve } from 'node:path'
 
 const target = process.env.SITE_TARGET || ''
@@ -17,6 +17,27 @@ if (target === 'tradelane') {
   if (existsSync(src)) {
     copyFileSync(src, dest)
     console.log('[site-target] SITE_TARGET=tradelane -> dist/index.html now serves the TradeLane page')
+
+    // robots.txt + sitemap.xml for tradelane.ca only. Written here rather than
+    // in public/ so the Vantage dealer site doesn't ship a sitemap pointing at
+    // another domain. Without these, both paths fell through the SPA catch-all
+    // and returned the homepage HTML.
+    const today = new Date().toISOString().slice(0, 10)
+    writeFileSync(resolve(dist, 'robots.txt'), [
+      'User-agent: *',
+      'Allow: /',
+      'Disallow: /widget',
+      '',
+      'Sitemap: https://tradelane.ca/sitemap.xml',
+      '',
+    ].join('\n'))
+    writeFileSync(resolve(dist, 'sitemap.xml'), `<?xml version="1.0" encoding="UTF-8"?>
+<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">
+  <url><loc>https://tradelane.ca/</loc><lastmod>${today}</lastmod><priority>1.0</priority></url>
+  <url><loc>https://tradelane.ca/privacy</loc><lastmod>${today}</lastmod><priority>0.3</priority></url>
+</urlset>
+`)
+    console.log('[site-target] wrote robots.txt and sitemap.xml for tradelane.ca')
   } else {
     console.warn('[site-target] tradelane.html not found in dist; leaving index.html as-is')
   }

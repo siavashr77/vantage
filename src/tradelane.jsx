@@ -136,6 +136,14 @@ function Hero() {
         // see .hero-pitch / .hero-form below for the mobile ordering
       }}>
         <div className="hero-pitch" style={{ flex: '1 1 420px', maxWidth: 520, paddingTop: 4 }}>
+          {/* Names the area up front: the ads promise "Toronto", and Google
+              and the visitor should both see that the page delivers it. */}
+          <p style={{
+            fontSize: 13.5, fontWeight: 700, letterSpacing: 0.6, textTransform: 'uppercase',
+            color: '#FFD34D', margin: '0 0 12px',
+          }}>
+            Sell or trade in your car · Toronto &amp; the GTA
+          </p>
           <h1 style={{
             fontSize: 'clamp(34px, 4.6vw, 50px)', fontWeight: 800, lineHeight: 1.08,
             letterSpacing: -1.4, margin: '0 0 20px',
@@ -264,6 +272,10 @@ function FAQ() {
     {
       q: 'What do I need to bring?',
       a: `Your ownership (vehicle permit), a valid driver's licence, and both sets of keys if you have them. If there's a loan, bring your lender details. If the car is owned by more than one person, everyone on the ownership needs to sign.`,
+    },
+    {
+      q: 'Which areas do you buy cars in?',
+      a: `We buy cars across Toronto and the GTA, including Mississauga, Brampton, Vaughan, Markham, Richmond Hill and Oakville. If you're just outside those areas, send your details anyway and we'll tell you if we can help.`,
     },
     {
       q: 'How long does the whole thing take?',
@@ -405,6 +417,7 @@ function Footer() {
         <Logo light />
         <div style={{ fontSize: 13, lineHeight: 1.6 }}>
           © {new Date().getFullYear()} TradeLane · We buy cars from local owners.<br />
+          Serving Toronto, Mississauga, Brampton, Vaughan, Markham, Richmond Hill and Oakville.<br />
           Estimates are not a binding offer and may be adjusted after a vehicle inspection.<br />
           Questions? <a href="mailto:sell@tradelane.ca" style={{ color: C.tealLight }}>sell@tradelane.ca</a> · <a href="/privacy" style={{ color: C.tealLight }}>Privacy Policy</a>
         </div>
