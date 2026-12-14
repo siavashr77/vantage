@@ -2,10 +2,11 @@ import crypto from 'crypto'
 import express from 'express'
 import cors from 'cors'
 import helmet from 'helmet'
-import rateLimit from 'express-rate-limit'
+import rateLimit, { ipKeyGenerator } from 'express-rate-limit'
 import fetch from 'node-fetch'
 import nodemailer from 'nodemailer'
 import { readFileSync } from 'fs'
+import { isIP } from 'net'
 import pg from 'pg'
 import { computeSuggestedBuy, confidenceFrom, accidentDeduction, needsNeighbourComps, yearStepFrom, adjustNeighbourComps } from './shared/suggestedBuy.js'
 
@@ -16,6 +17,17 @@ const PORT = process.env.PORT || 3001
 // Behind Railway's proxy — needed so express-rate-limit sees real client IPs
 // (via X-Forwarded-For) instead of the proxy's IP.
 app.set('trust proxy', 1)
+
+// The visitor's own address. Railway's edge puts it in X-Real-IP. req.ip alone
+// is NOT enough here: behind Railway it resolves to an internal hop shared by
+// every visitor, which made the per-visitor caps and rate limits count the
+// whole site as one person (a RAV4 seller got no price on Dec 14 because of
+// it). Falls back to req.ip when the header is missing or not an address.
+function clientIp(req) {
+  const real = String(req.headers['x-real-ip'] || '').trim()
+  return isIP(real) ? real : (req.ip || '')
+}
+const visitorKey = req => ipKeyGenerator(clientIp(req))
 
 // ── Security headers (helmet) ────────────────────────────────────────
 // Sensible defaults. CSP is left off here because the API serves JSON, not
@@ -55,12 +67,12 @@ app.use(express.json({ limit: '12mb' }))
 // and/or an Anthropic call) so the public can't drain the API budget or flood us.
 const generalLimiter = rateLimit({
   windowMs: 60 * 1000, max: 120,            // 120 req/min/IP across the API
-  standardHeaders: true, legacyHeaders: false,
+  standardHeaders: true, legacyHeaders: false, keyGenerator: visitorKey,
   message: { error: 'Too many requests — please slow down.' },
 })
 const strictLimiter = rateLimit({
   windowMs: 60 * 1000, max: 15,             // 15 req/min/IP on costly/public routes
-  standardHeaders: true, legacyHeaders: false,
+  standardHeaders: true, legacyHeaders: false, keyGenerator: visitorKey,
   message: { error: 'Too many requests — please try again in a minute.' },
 })
 // Lead submission is public by necessity and can't sit behind auth. Someone
@@ -69,7 +81,7 @@ const strictLimiter = rateLimit({
 // this form once; five an hour is generous for a household behind one IP.
 const leadSubmitLimiter = rateLimit({
   windowMs: 60 * 60 * 1000, max: 5,
-  standardHeaders: true, legacyHeaders: false,
+  standardHeaders: true, legacyHeaders: false, keyGenerator: visitorKey,
   message: { error: 'Too many estimate requests from this connection. Please try again later, or call us.' },
 })
 app.use('/api/', generalLimiter)
@@ -732,7 +744,7 @@ function logAccess(req, action, { subject, subjectId, detail } = {}) {
     `INSERT INTO access_log(dealer_key, actor, actor_id, action, subject, subject_id, detail, ip)
      VALUES($1,$2,$3,$4,$5,$6,$7,$8)`,
     [DEALER_KEY, actor, req.clerkUserId || '', action, subject || '', String(subjectId || ''),
-     detail ? JSON.stringify(detail) : null, (req.ip || '').slice(0, 45)]
+     detail ? JSON.stringify(detail) : null, clientIp(req).slice(0, 45)]
   ).catch(e => console.error('access log:', e.message))
 }
 
@@ -2988,10 +3000,10 @@ app.post('/api/leads', leadSubmitLimiter, async (req, res) => {
       if (cachedMkt) {
         market = cachedMkt
       } else {
-        const gate = await leadLookupGate({ ip: req.ip, vehicleKey })
+        const gate = await leadLookupGate({ ip: clientIp(req), vehicleKey })
         if (gate.allowed) {
           market = await marketForLead(mArgs)
-          recordLeadLookup(req.ip, vehicleKey)
+          recordLeadLookup(clientIp(req), vehicleKey)
         }
         // gate refused → market stays null → noMarket → specialist follow-up.
       }
@@ -3000,7 +3012,7 @@ app.post('/api/leads', leadSubmitLimiter, async (req, res) => {
       // adds to the per-IP count.
       const odoKm = Math.round(Number(b.odometer) || 0)
       if (market && market.mid && odoKm > 0 && needsNeighbourComps(market.comps, odoKm)) {
-        const g = await leadLookupGate({ ip: req.ip, vehicleKey })
+        const g = await leadLookupGate({ ip: clientIp(req), vehicleKey })
         const nb = await getNeighbourComps({ year, make, model, trim, postal, km: odoKm, allowFetch: g.allowed })
         if (nb && Array.isArray(nb.comps) && nb.comps.length) neighbourComps = nb.comps
       }
