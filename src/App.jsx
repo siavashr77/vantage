@@ -11,7 +11,7 @@ import {
   FileSearch, Mail, ExternalLink, ScanLine, Edit3, Share2, Info, Copy, Check, MoreVertical
 } from "lucide-react";
 import VINScanner from './VINScanner.jsx'
-import { computeSuggestedBuy, confidenceFrom, LUXURY_MAKES } from '../shared/suggestedBuy.js'
+import { computeSuggestedBuy, confidenceFrom, LUXURY_MAKES, kmAdjustedMarket, needsNeighbourComps } from '../shared/suggestedBuy.js'
 import { useNavigate, useLocation } from 'react-router-dom'
 import * as XLSX from 'xlsx'
 
@@ -70,12 +70,6 @@ function calcAction(vehicleMds, fleetAvgMds){
   return Math.round(fleetAvgMds - vehicleMds);
 }
 
-function odometerAdj(vehicleOdo, marketAvgOdo){
-  if(!vehicleOdo||!marketAvgOdo) return null;
-  const diff = Number(marketAvgOdo) - Number(vehicleOdo);
-  const rate = 0.08; // $0.08 per km
-  return Math.round(diff * rate);
-}
 
 function mockHistoricalData(make, model){
   // Mock dealer historical data — replace with real data from DMS
@@ -2525,6 +2519,34 @@ function AppraisalForm({initial,onSave,onBack,showToast,onConvert,onFinalize,onU
     // eslint-disable-next-line react-hooks/exhaustive-deps
   },[a.vin,a.year,a.make,a.model,a.odometer]);
 
+  // Neighbour model years. When this car's km is far from every listing (fewer
+  // than 3 within 25,000 km), ask once for the year either side at similar km.
+  // It costs the server 1 call the first time, then it's cached; keyed by
+  // 10,000 km band so a small km correction doesn't ask again.
+  useEffect(()=>{
+    const km=Number(a.odometer);
+    const key=[a.year,a.make,a.model,a.series||'',Math.round(km/10000)].join('|').toLowerCase();
+    if(!(km>0)||!/^\d{4}$/.test(String(a.year||''))||!a.make||!a.model) return;
+    if(!needsNeighbourComps(a._comps,km)){
+      if(a._nbrComps&&a._nbrKey!==key) setA(p=>({...p,_nbrComps:null,_nbrMeta:null,_nbrKey:''}));
+      return;
+    }
+    if(a._nbrKey===key) return;
+    const dealer=onGetDealer?onGetDealer():null;
+    const postal=(a.postal||'').trim()||dealer?.postal||'';
+    const t=setTimeout(async()=>{
+      try{
+        const qs=new URLSearchParams({year:String(a.year),make:a.make,model:a.model,trim:a.series||'',postal,km:String(km)});
+        const r=await fetch(`${API_BASE}/api/market-nearby?${qs}`).then(x=>x.ok?x.json():null);
+        if(!r) return;
+        setA(p=>({...p,_nbrComps:Array.isArray(r.comps)&&r.comps.length?r.comps:null,_nbrMeta:r.meta||null,_nbrKey:key}));
+        setIsDirty(true);
+      }catch{ /* never block the appraisal */ }
+    },1500);
+    return()=>clearTimeout(t);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  },[a._comps,a.odometer,a.year,a.make,a.model,a.series]);
+
   // Trims for a car picked by hand (no VIN). A decoded VIN brings its own
   // candidate list, which is more exact, so this only fills an empty list. The
   // server caches each model's trims, so this is free after the first time
@@ -2939,7 +2961,7 @@ function AppraisalForm({initial,onSave,onBack,showToast,onConvert,onFinalize,onU
           Costs and notes page, one tap away. */}
       <Sec title="Offer" icon={DollarSign} accent hidden={!!sub}>
         {(()=>{
-          const sb=a.marketMid?computeSuggestedBuy({...a,comps:a._comps},dealerCfg):null;
+          const sb=a.marketMid?computeSuggestedBuy({...a,comps:a._comps,extraComps:a._nbrComps},dealerCfg):null;
           if(sb) formulaBuyRef.current=sb.suggested;
           // The second opinion only earns space when it disagrees.
           const aiSecond=sb&&a._ai?.buy?(()=>{
@@ -3195,25 +3217,38 @@ function AppraisalForm({initial,onSave,onBack,showToast,onConvert,onFinalize,onU
                       </div>
                     );
                   })()}
-                  {/* Where this car sits in the range. Its dot is the middle
-                      price nudged for its km against the listings' typical km. */}
+                  {/* Where this car sits. Its dot is the same km-matched value the
+                      offer is built from (one rule everywhere), and the range
+                      under it moves with that value. */}
                   {(()=>{
                     const lo=Number(a.marketLow), hi=Number(a.marketHigh), mid=Number(a.marketMid);
                     if(!(lo>0&&hi>lo&&mid>0)) return null;
-                    const avgKm=a.marketAvgOdometer||a._medianCompMileage;
-                    const car=Math.round(mid+((a.odometer&&avgKm)?(odometerAdj(a.odometer,avgKm)||0):0));
-                    const pos=v=>Math.max(0,Math.min(100,((v-lo)/(hi-lo))*100));
+                    const kmm=kmAdjustedMarket({...a,comps:a._comps});
+                    const car=kmm?kmm.mid:mid;
+                    const L=Math.min(lo,car), H=Math.max(hi,car);
+                    const pos=v=>Math.max(0,Math.min(100,((v-L)/(H-L))*100));
+                    const typKm=a._medianCompMileage||a.marketAvgOdometer;
+                    const nm=a._nbrMeta;
                     return (
                       <div style={{margin:'16px 0 4px'}}>
                         <div style={{position:'relative',height:8,borderRadius:4,background:C.navyMuted,border:`1px solid ${C.border}`}}>
+                          <div style={{position:'absolute',left:`${pos(lo)}%`,width:`${pos(hi)-pos(lo)}%`,top:0,bottom:0,background:C.navyBorder,borderRadius:4}}/>
                           <div style={{position:'absolute',left:`${pos(mid)}%`,top:-4,width:2,height:14,background:C.textLight,transform:'translateX(-1px)'}}/>
                           <div title="This car" style={{position:'absolute',left:`${pos(car)}%`,top:-7,width:20,height:20,borderRadius:10,background:C.navy,border:'3px solid #fff',boxShadow:'0 1px 4px rgba(0,0,0,0.3)',transform:'translateX(-10px)'}}/>
                         </div>
                         <div style={{display:'flex',justifyContent:'space-between',gap:8,fontSize:13,color:C.textLight,marginTop:10}}>
-                          <span>{fmt(lo)}</span>
+                          <span>{fmt(L)}</span>
                           <span style={{color:C.navy,fontWeight:700}}>This car ≈ {fmt(car)}</span>
-                          <span>{fmt(hi)}</span>
+                          <span>{fmt(H)}</span>
                         </div>
+                        {kmm&&(
+                          <div style={{fontSize:13,color:C.textMid,marginTop:8,lineHeight:1.5}}>
+                            At {fmtN(a.odometer)} km: {fmt(kmm.low)}–{fmt(kmm.high)}
+                            {typKm?` · ${kmm.shift>=0?'+':'−'}${fmt(Math.abs(kmm.shift))} vs the listings' typical ${fmtN(typKm)} km`:''}
+                            {kmm.pm.neighbourCount?` · includes ${kmm.pm.neighbourCount} ${nm&&nm.yearStepPct?`listings from a year either side (${Math.round(nm.yearStepPct*100)}% a year)`:'listings from a year either side'}`:''}
+                            {kmm.pm.soldCount?` · recent sales ${kmm.pm.soldFactor>=1?'+':'−'}${Math.abs(Math.round((kmm.pm.soldFactor-1)*1000)/10)}%`:''}
+                          </div>
+                        )}
                       </div>
                     );
                   })()}

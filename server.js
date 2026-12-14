@@ -7,7 +7,7 @@ import fetch from 'node-fetch'
 import nodemailer from 'nodemailer'
 import { readFileSync } from 'fs'
 import pg from 'pg'
-import { computeSuggestedBuy, confidenceFrom, accidentDeduction } from './shared/suggestedBuy.js'
+import { computeSuggestedBuy, confidenceFrom, accidentDeduction, needsNeighbourComps, yearStepFrom, adjustNeighbourComps } from './shared/suggestedBuy.js'
 
 const app = express()
 // Railway (and most hosts) inject PORT; fall back to 3001 for local dev.
@@ -1260,6 +1260,7 @@ function photoAttachments(photos) {
 // we'll be in touch, reply if anything changed.
 const looksLikeEmail = v => typeof v === 'string' && /^[^\s@<>]+@[^\s@<>]+\.[^\s@<>]+$/.test(v)
 function sellerAutoReplyText(s) {
+  const money = n => (n || n === 0) ? '$' + Number(n).toLocaleString('en-CA') : ''
   const first = String(s.customerName || '').trim().split(/\s+/)[0] || 'there'
   const car = s.vehicle ? `your ${s.vehicle}` : 'your car'
   const lines = [
@@ -1794,7 +1795,7 @@ async function decodeVinCached(vin) {
 // Back-compat shim: the MarketCheck fetch used decodeVinYMMT for YMMT only.
 async function decodeVinYMMT(vin) { return decodeVinCached(vin) }
 
-async function fetchListingsMarketCheck({ vin, specId, match, status, postal, radius, callerTrim, callerDrive, callerModel }) {
+async function fetchListingsMarketCheck({ vin, specId, match, status, postal, radius, callerTrim, callerDrive, callerModel, yearRange, kmRange, noRetry }) {
   let specModelFallback = ''
   if (!MARKETCHECK_API_KEY) throw new Error('MARKETCHECK_API_KEY not set')
   const isSold = status === 'dropped'
@@ -1916,6 +1917,15 @@ async function fetchListingsMarketCheck({ vin, specId, match, status, postal, ra
     // Canada, which is what an unfiltered search does.
     throw new Error('No vehicle specified for market search')
   }
+  // Neighbour-year lookups (getNeighbourComps): a span of model years, limited
+  // to a km window, in one call. MarketCheck's odometer filter is in miles.
+  if (Array.isArray(yearRange) && yearRange.length === 2) {
+    params.delete('year')
+    params.set('year_range', `${yearRange[0]}-${yearRange[1]}`)
+  }
+  if (Array.isArray(kmRange) && kmRange.length === 2) {
+    params.set('miles_range', `${Math.max(0, Math.round(kmRange[0] / 1.609344))}-${Math.round(kmRange[1] / 1.609344)}`)
+  }
   const url = `${base}?${params.toString()}`
   const r = await mcFetch(url)
   if (!r.ok) {
@@ -1933,7 +1943,7 @@ async function fetchListingsMarketCheck({ vin, specId, match, status, postal, ra
 
   // Hyphenated model names are ambiguous once slugged (see deSlug above), so a
   // zero-result spec search retries with the other reading before giving up.
-  if (!listings.length && specId) {
+  if (!listings.length && specId && !noRetry) {
     // Retry in order of decreasing specificity. A spec id can't tell us where
     // the model ends and the trim begins, so rather than guess once and return
     // nothing, try each reading and take the first that finds real listings.
@@ -2747,6 +2757,87 @@ function recordLeadLookup(ip, vehicleKey) {
   pool.query(`INSERT INTO lead_vehicle_lookups (ip, vehicle_key) VALUES ($1, $2)`, [ip, vehicleKey]).catch(() => {})
 }
 
+// ── Neighbour model years ─────────────────────────────────────────────
+// When the appraised car's km is far from every listing (fewer than 3 within
+// 25,000 km — see needsNeighbourComps), pull the model year either side,
+// limited to a km window around the car, and translate them to its year. The
+// year step is measured from the two sets themselves (they share the km
+// window); YEAR_STEP_PCT is the fallback when one side is thin.
+//
+// Cost: 1 MarketCheck call (year −1 to +1 in one search), no retries. Cached like any
+// market lookup (30 days, or 1 day when thin) per car, area and 10,000 km
+// band, so a repeat or a small km correction is free. Refused past the same
+// monthly budget line as lead lookups.
+const NEIGHBOUR_KM_WINDOW = 35000
+const YEAR_STEP_DEFAULT = Number(process.env.YEAR_STEP_PCT || 0.08)
+async function getNeighbourComps({ year, make, model, trim = '', postal, km, allowFetch = true }) {
+  const y = Number(year), k = Number(km)
+  if (MARKET_PROVIDER === 'vinaudit' || !MARKETCHECK_API_KEY) return null
+  if (!(y > 1980) || !make || !model || !(k > 0)) return null
+  const fsa = (postal || '').toString().toUpperCase().replace(/\s+/g, '').slice(0, 3)
+  const bucket = Math.round(k / 10000)
+  const key = `nbr|${MARKET_SHAPE_VERSION}|${y}|${make}|${model}|${trim}|${fsa}|${bucket}`.toLowerCase()
+  const cached = await getCachedMarket(key)
+  if (cached) return { ...cached, _cached: true }
+  if (!allowFetch) return null
+  const used = await mcCallsThisMonth()
+  if (used >= Math.floor(MC_MONTHLY_BUDGET * MC_LEAD_CUTOFF_PCT)) {
+    console.warn(`neighbour lookup GATED (budget): ${used}/${MC_MONTHLY_BUDGET}`)
+    return null
+  }
+  const center = bucket * 10000
+  const kmRange = [Math.max(0, center - NEIGHBOUR_KM_WINDOW), center + NEIGHBOUR_KM_WINDOW]
+  const subjectTrim = normalizeTrim(trim)
+  let older = [], newer = []
+  try {
+    // One call covers both neighbour years; the subject's own year is left
+    // out, since it's already in the main comp set.
+    const specId = [y, make, model].map(x => String(x).toLowerCase().replace(/\s+/g, '-')).join('_')
+    const raw = await fetchListingsMarketCheck({ specId, status: 'active', postal, radius: 160, callerModel: model, yearRange: [y - 1, y + 1], kmRange, noRetry: true })
+    let comps = buildComps(dedupeByVin(raw)).filter(c => c.status !== 'dropped' && Number.isFinite(c.mileage))
+    if (subjectTrim) {
+      const same = comps.filter(c => {
+        const ct = normalizeTrim(`${c.trim || ''} ${c.title || ''}`)
+        return !ct || trimContains(ct, subjectTrim)
+      })
+      if (same.length >= 3) comps = same
+    }
+    const light = c => ({ price: c.price, mileage: c.mileage, trim: c.trim || '', year: Number(c.year) })
+    older = filterPriceOutliers(comps.filter(c => Number(c.year) === y - 1)).map(light)
+    newer = filterPriceOutliers(comps.filter(c => Number(c.year) === y + 1)).map(light)
+  } catch (e) {
+    console.error('neighbour comps error:', e.message)
+  }
+  const step = yearStepFrom(older, newer, YEAR_STEP_DEFAULT)
+  const comps = adjustNeighbourComps(older, newer, step.pct)
+  const out = {
+    compCount: comps.length, comps,
+    meta: { yearStepPct: step.pct, yearStepMeasured: step.measured, kmRange, olderCount: older.length, newerCount: newer.length, fetchedAt: new Date().toISOString() },
+  }
+  setCachedMarket(key, out).catch(() => {})
+  return out
+}
+
+// GET /api/market-nearby?year=&make=&model=&trim=&postal=&km= — neighbour-year
+// listings for the appraisal page. The page only asks when needsNeighbourComps
+// says the km is far from the listings.
+app.get('/api/market-nearby', strictLimiter, async (req, res) => {
+  const q = k => (req.query[k] || '').toString().trim()
+  const year = q('year'), make = q('make').slice(0, 40), model = q('model').slice(0, 60)
+  const trim = q('trim').slice(0, 60), postal = q('postal').slice(0, 10), km = Number(q('km'))
+  if (!/^\d{4}$/.test(year) || !make || !model || !(km > 0)) {
+    return res.status(400).json({ error: 'year, make, model and km required' })
+  }
+  try {
+    const r = await getNeighbourComps({ year, make, model, trim, postal, km })
+    if (!r) return res.json({ success: true, comps: [], skipped: true })
+    res.json({ success: true, comps: r.comps, meta: r.meta, cached: !!r._cached })
+  } catch (e) {
+    console.error('market-nearby error:', e.message)
+    res.json({ success: true, comps: [] })   // never block the appraisal
+  }
+})
+
 async function marketForLead(args) {
   const key = marketCacheKey(args)
   const hit = await getCachedMarket(key)
@@ -2822,9 +2913,13 @@ async function marketForLeadRaw({ vin, specId, postal, callerModel }) {
   const stats = computeMarketFromComps(activeComps)
   if (!stats) return null
   const mds = marketDaySupply(activeComps.length, soldComps.length, 45)
-  // Return lightweight comps (price+mileage only) so the shared brain can run
-  // the price↔km regression. Cached in market_cache alongside mid/mds.
-  const comps = activeComps.map(c => ({ price: c.price, mileage: c.mileage }))
+  // Return lightweight comps (price+mileage only) so the shared brain can fit
+  // the price↔km curve. Recent sold listings ride along marked 'dropped': they
+  // never count as active, but they nudge the price near the car's km.
+  const comps = [
+    ...activeComps.map(c => ({ price: c.price, mileage: c.mileage })),
+    ...soldComps.map(c => ({ price: c.price, mileage: c.mileage, status: 'dropped' })),
+  ]
   return { mid: stats.mid, mds, compCount: activeComps.length, comps }
 }
 
@@ -2882,6 +2977,7 @@ app.post('/api/leads', leadSubmitLimiter, async (req, res) => {
     // abuse gates. A gated lead flows into the specialist path below — the
     // customer is captured, just without an instant number.
     let market = null
+    let neighbourComps = null
     const specId = !vin
       ? [year, make, model, trim].filter(Boolean).map(s => s.toLowerCase().replace(/\s+/g, '-')).join('_')
       : null
@@ -2899,6 +2995,15 @@ app.post('/api/leads', leadSubmitLimiter, async (req, res) => {
         }
         // gate refused → market stays null → noMarket → specialist follow-up.
       }
+      // Car's km far from every listing → neighbour model years (1 call,
+      // cached). Same gates as the market lookup; the same vehicle key never
+      // adds to the per-IP count.
+      const odoKm = Math.round(Number(b.odometer) || 0)
+      if (market && market.mid && odoKm > 0 && needsNeighbourComps(market.comps, odoKm)) {
+        const g = await leadLookupGate({ ip: req.ip, vehicleKey })
+        const nb = await getNeighbourComps({ year, make, model, trim, postal, km: odoKm, allowFetch: g.allowed })
+        if (nb && Array.isArray(nb.comps) && nb.comps.length) neighbourComps = nb.comps
+      }
     } catch (e) { console.error('lead market error:', e.message) }
 
     // If the market lookup comes back empty, we DON'T lose the lead — persist it
@@ -2909,7 +3014,7 @@ app.post('/api/leads', leadSubmitLimiter, async (req, res) => {
 
     // Suggested buy (only when we have market data).
     const sb = noMarket ? null : computeSuggestedBuy(
-      { marketMid: market.mid, marketDaysSupply: market.mds, make, comps: market.comps, odometer },
+      { marketMid: market.mid, marketDaysSupply: market.mds, make, comps: market.comps, extraComps: neighbourComps, odometer },
       WIDGET_DEALER
     )
 

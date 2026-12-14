@@ -64,106 +64,227 @@ export function historyAdjustment(carfax, targetRetail) {
 }
 
 // ── Price ↔ mileage pattern (market-derived) ────────────────────────────
-// Find the relationship between price and km IN THE ACTUAL COMP SET, then read
-// it at the appraised car's km to get a mileage-correct value. The market itself
-// tells us what a km is worth for this exact vehicle — no guessed per-km rate.
+// Read what a km is worth for THIS vehicle from the comp set itself, then price
+// the appraised car at its own km. Four things shape the read:
+//
+//  1. A CURVE, not a straight line: price = a + b·√km. Cars lose value fastest
+//     in their early km, which a straight line can't show — it underpriced
+//     low-km cars. Past the last listing the curve is continued along its own
+//     tangent (it doesn't keep steepening toward 0 km), and the result is held
+//     within MIN_OF_MEDIAN..MAX_OF_MEDIAN of the median listing price.
+//  2. CLOSE-KM WEIGHTING: listings with km near the appraised car's count more
+//     (a bell-curve weight around its km, with a floor so the whole market
+//     still shapes the line).
+//  3. NEIGHBOUR YEARS (optional `extraComps`): when the car's km is far from
+//     every listing, the server pulls one model year either side at similar km,
+//     already adjusted to this model year. They join the fit at reduced weight.
+//  4. SOLD LISTINGS: listings that recently left the market (status 'dropped')
+//     near the car's km nudge the price toward what actually sold, by at most
+//     ±SOLD_MAX_NUDGE.
 //
 // Returns:
-//   { price, basis, confidence, slope, compCount, kmInRange, note }
-//   • price       — predicted price at subjectKm (or median fallback)
-//   • basis       — 'regression' | 'median' (how price was derived)
-//   • confidence  — 'High' | 'Medium' | 'Low'
-//   • kmInRange   — is subjectKm within the comps' km spread?
-//
-// Confidence is LOW when the subject km isn't close to the comps (extrapolation)
-// or too few comps carry usable km — i.e. the pattern is guessing.
-export function priceAtMileage(comps, subjectKm, medianMid) {
-  const km = Number(subjectKm);
-  // Usable points: both price and mileage present and sane.
-  const pts = (comps || [])
+//   { price, basis, confidence, slope, compCount, kmInRange, extreme, note,
+//     curve, soldFactor, soldCount, neighbourCount, capped }
+//   • price  — predicted retail at subjectKm (or median fallback)
+//   • basis  — 'curve' | 'median'
+//   • slope  — $ per km AT the car's km (negative), for display
+//   • curve  — km → price function for the fitted market (null on fallback)
+export const MIN_PTS = 6                 // below this, a fit isn't reliable
+export const NEAR_KM = 25000             // "a listing like mine" = within this many km
+export const NEIGHBOUR_WEIGHT = 0.7      // a year-adjusted listing counts 70%
+export const MIN_OF_MEDIAN = 0.55        // never price below 55% of the median listing
+export const MAX_OF_MEDIAN = 1.40        // …or above 140% of it
+export const SOLD_MAX_NUDGE = 0.075      // sold prices move the number by ±7.5% at most
+
+const median = arr => {
+  const s = [...arr].sort((a, b) => a - b)
+  if (!s.length) return null
+  const m = Math.floor(s.length / 2)
+  return s.length % 2 ? s[m] : (s[m - 1] + s[m]) / 2
+}
+const quantile = (arr, q) => {
+  const s = [...arr].sort((a, b) => a - b)
+  if (!s.length) return null
+  const i = (s.length - 1) * q, lo = Math.floor(i), hi = Math.ceil(i)
+  return s[lo] + (s[hi] - s[lo]) * (i - lo)
+}
+
+// Points with a usable price and km. Active listings by default; sold
+// ('dropped') ones only when asked; the subject car itself never.
+export function compPoints(comps, { sold = false } = {}) {
+  return (comps || [])
+    .filter(c => c && !c.isSubject && ((c.status === 'dropped') === sold))
     .map(c => ({ x: Number(c.mileage), y: Number(c.price) }))
-    .filter(p => Number.isFinite(p.x) && p.x > 0 && Number.isFinite(p.y) && p.y > 0);
+    .filter(p => Number.isFinite(p.x) && p.x > 0 && Number.isFinite(p.y) && p.y > 0)
+}
 
-  const MIN_PTS = 6;               // below this, regression isn't reliable
-  // opts.force: override confidence (used when the FALLBACK itself signals an
-  // unreliable/extreme situation that must gate the widget).
-  const fallback = (note, opts = {}) => ({
-    price: Number(medianMid) || null, basis: 'median',
-    confidence: opts.force || ((Number(comps?.length) || 0) >= 12 ? 'High' : (Number(comps?.length) || 0) >= MIN_PTS ? 'Medium' : 'Low'),
-    slope: null, compCount: pts.length, kmInRange: null,
-    extreme: !!opts.extreme, note,
-  });
+// True when fewer than 3 active listings sit within NEAR_KM of the car — the
+// one case where it's worth spending calls on neighbouring model years.
+export function needsNeighbourComps(comps, subjectKm) {
+  const km = Number(subjectKm)
+  if (!Number.isFinite(km) || km <= 0) return false
+  const pts = compPoints(comps)
+  if (!pts.length) return false
+  return pts.filter(p => Math.abs(p.x - km) <= NEAR_KM).length < 3
+}
 
-  // No subject km, or too few usable points → fall back to the median mid.
-  if (!Number.isFinite(km) || km <= 0) return fallback('no odometer — using median market price');
-  if (pts.length < MIN_PTS) return fallback('too few comps with mileage — using median market price');
+// Year step from the neighbour years themselves: both sets are pulled in the
+// same km window, so newer ÷ older ≈ (1+step)². Falls back to `fallbackPct`
+// when either side is too thin, and is held to 3%–15% a year.
+export function yearStepFrom(older, newer, fallbackPct = 0.08) {
+  const o = (older || []).map(c => Number(c.price)).filter(p => p > 0)
+  const n = (newer || []).map(c => Number(c.price)).filter(p => p > 0)
+  if (o.length < 3 || n.length < 3) return { pct: fallbackPct, measured: false }
+  const ratio = median(n) / median(o)
+  if (!(ratio > 0)) return { pct: fallbackPct, measured: false }
+  const pct = Math.min(0.15, Math.max(0.03, Math.sqrt(ratio) - 1))
+  return { pct: Math.round(pct * 1000) / 1000, measured: true }
+}
 
-  // Least-squares linear fit: y = a + b·x  (b = $/km, expected negative).
-  const n = pts.length;
-  const sx = pts.reduce((s, p) => s + p.x, 0);
-  const sy = pts.reduce((s, p) => s + p.y, 0);
-  const sxx = pts.reduce((s, p) => s + p.x * p.x, 0);
-  const sxy = pts.reduce((s, p) => s + p.x * p.y, 0);
-  const denom = n * sxx - sx * sx;
-  if (denom === 0) return fallback('comps have no mileage spread — using median market price');
-  const slope = (n * sxy - sx * sy) / denom;
-  const intercept = (sy - slope * sx) / n;
+// Translate neighbour-year listings to the subject's model year.
+export function adjustNeighbourComps(older, newer, stepPct) {
+  const tag = (c, f, dy) => ({ ...c, price: Math.round(Number(c.price) * f), rawPrice: Number(c.price), yearOffset: dy, yearAdjusted: true })
+  return [
+    ...(older || []).filter(c => Number(c.price) > 0).map(c => tag(c, 1 + stepPct, -1)),
+    ...(newer || []).filter(c => Number(c.price) > 0).map(c => tag(c, 1 / (1 + stepPct), +1)),
+  ]
+}
 
-  // A POSITIVE slope (price rising with km) is nonsensical — it means km doesn't
-  // explain price in this comp set (e.g. trucks: trim/options dominate). Don't
-  // let it inflate a high-km car. Treat as "no usable mileage pattern" → median,
-  // and if the car is high-km that's a specialist case.
-  if (slope >= 0) {
-    return fallback('mileage does not track price in this market — using median; verify mileage manually', { force: 'Medium' });
-  }
-
-  // Fit strength (R²) — how well km explains price. Weak fit → shrink toward median.
-  const meanY = sy / n;
-  let ssTot = 0, ssRes = 0;
+// Weighted least squares for y = a + b·√x.
+function fitSqrt(pts) {
+  let sw = 0, st = 0, sy = 0, stt = 0, sty = 0
   for (const p of pts) {
-    const pred = intercept + slope * p.x;
-    ssTot += (p.y - meanY) ** 2;
-    ssRes += (p.y - pred) ** 2;
+    const t = Math.sqrt(p.x)
+    sw += p.w; st += p.w * t; sy += p.w * p.y; stt += p.w * t * t; sty += p.w * t * p.y
   }
-  const r2 = ssTot > 0 ? 1 - ssRes / ssTot : 0;
+  const den = sw * stt - st * st
+  if (!(sw > 0) || !(Math.abs(den) > 1e-9)) return null
+  const b = (sw * sty - st * sy) / den
+  const a = (sy - b * st) / sw
+  const my = sy / sw
+  let tot = 0, res = 0
+  for (const p of pts) {
+    tot += p.w * (p.y - my) ** 2
+    res += p.w * (p.y - (a + b * Math.sqrt(p.x))) ** 2
+  }
+  return { a, b, r2: tot > 0 ? 1 - res / tot : 0 }
+}
 
-  // Where does the subject km sit relative to the comps?
-  const xs = pts.map(p => p.x).sort((a, b) => a - b);
-  const kmMin = xs[0], kmMax = xs[xs.length - 1];
-  const span = kmMax - kmMin || 1;
-  // "Close to market" = within the comp range, or within ~15% of the span beyond it.
-  const tol = span * 0.15;
-  const kmInRange = km >= kmMin - tol && km <= kmMax + tol;
-  // Extreme = well outside the comp range (your 200,000km case with low-km comps).
-  const extreme = km < kmMin - span * 0.5 || km > kmMax + span * 0.5;
+export function priceAtMileage(comps, subjectKm, medianMid, opts = {}) {
+  const km = Number(subjectKm)
+  const active = compPoints(comps)
+  const extra = compPoints((opts.extraComps || []).map(c => ({ ...c, status: 'active' })))
+  const sold = compPoints(comps, { sold: true })
+  const mid = Number(medianMid) || median(active.map(p => p.y)) || null
 
-  let predicted = Math.round(intercept + slope * km);
-  // Nonsense prediction (≤0 or non-finite) — happens when the subject km is so
-  // far out the line goes negative. This is the extreme-mileage case: do NOT
-  // quietly use the median at full confidence; force Low + extreme so the widget
-  // routes to a specialist and the appraiser sees the flag.
+  const fallback = (note, o = {}) => ({
+    price: mid, basis: 'median',
+    confidence: o.force || (active.length >= 12 ? 'High' : active.length >= MIN_PTS ? 'Medium' : 'Low'),
+    slope: null, compCount: active.length, kmInRange: null,
+    extreme: !!o.extreme, note, curve: null,
+    soldFactor: 1, soldCount: 0, neighbourCount: 0, capped: false,
+  })
+
+  if (!Number.isFinite(km) || km <= 0) return fallback('no odometer — using median market price')
+  if (active.length + extra.length < MIN_PTS || active.length < 3) {
+    return fallback('too few comps with mileage — using median market price')
+  }
+
+  const all = [...active.map(p => ({ ...p, base: 1 })), ...extra.map(p => ({ ...p, base: NEIGHBOUR_WEIGHT }))]
+  const xs = all.map(p => p.x).sort((a, b) => a - b)
+  const kmMin = xs[0], kmMax = xs[xs.length - 1]
+  if (kmMax - kmMin < 1) return fallback('comps have no mileage spread — using median market price')
+
+  // Close-km weighting. Bandwidth follows the spread of the market, never
+  // narrower than 20,000 km; the 0.25 floor keeps far listings in the shape.
+  const bw = Math.max(20000, 0.5 * (quantile(xs, 0.75) - quantile(xs, 0.25)))
+  const pts = all.map(p => ({ ...p, w: p.base * (0.25 + 0.75 * Math.exp(-0.5 * ((p.x - km) / bw) ** 2)) }))
+
+  const fit = fitSqrt(pts)
+  if (!fit) return fallback('comps have no mileage spread — using median market price')
+  // Price RISING with km means km doesn't explain price here (trims/options
+  // dominate) — don't let that inflate a high-km car.
+  if (fit.b >= 0) {
+    return fallback('mileage does not track price in this market — using median; verify mileage manually', { force: 'Medium' })
+  }
+  const f = x => fit.a + fit.b * Math.sqrt(x)
+  const df = x => fit.b / (2 * Math.sqrt(x))
+  // Beyond the listings, continue along the edge tangent instead of the curve.
+  const curve = x => x < kmMin ? f(kmMin) + df(kmMin) * (x - kmMin)
+    : x > kmMax ? f(kmMax) + df(kmMax) * (x - kmMax)
+    : f(x)
+
+  const span = kmMax - kmMin
+  const kmInRange = km >= kmMin - span * 0.15 && km <= kmMax + span * 0.15
+  const extreme = km < kmMin - span * 0.5 || km > kmMax + span * 0.5
+
+  let predicted = curve(km)
   if (!Number.isFinite(predicted) || predicted <= 0) {
-    return fallback('appraised mileage far outside comparable listings — specialist review needed', { force: 'Low', extreme: true });
+    return fallback('appraised mileage far outside comparable listings — specialist review needed', { force: 'Low', extreme: true })
   }
 
-  // Confidence: needs a real fit AND the subject km near the comps.
-  let confidence = 'High';
-  if (extreme || r2 < 0.15) confidence = 'Low';
-  else if (!kmInRange || r2 < 0.4 || n < 12) confidence = 'Medium';
-
-  // Weak-but-usable fit: blend toward median so a spurious slope can't dominate.
-  if (r2 < 0.15 && Number(medianMid) > 0) {
-    predicted = Math.round(0.5 * predicted + 0.5 * Number(medianMid));
+  // Sold nudge: how sold listings near this km compare with the active curve.
+  let soldFactor = 1, soldCount = 0
+  const soldNear = sold.filter(p => Math.abs(p.x - km) <= Math.max(30000, 1.5 * bw))
+  if (soldNear.length >= 3) {
+    const r = median(soldNear.map(p => p.y / curve(p.x)).filter(v => Number.isFinite(v) && v > 0))
+    if (r) {
+      soldFactor = 1 + Math.max(-SOLD_MAX_NUDGE, Math.min(SOLD_MAX_NUDGE, 0.5 * (r - 1)))
+      soldCount = soldNear.length
+      predicted *= soldFactor
+    }
   }
+
+  // Weak fit: blend toward the median so a spurious slope can't dominate.
+  if (fit.r2 < 0.15 && mid > 0) predicted = 0.5 * predicted + 0.5 * mid
+
+  let capped = false
+  if (mid > 0) {
+    const lo = mid * MIN_OF_MEDIAN, hi = mid * MAX_OF_MEDIAN
+    if (predicted < lo) { predicted = lo; capped = true }
+    if (predicted > hi) { predicted = hi; capped = true }
+  }
+  predicted = Math.round(predicted)
+
+  const n = pts.length
+  let confidence = 'High'
+  if (extreme || fit.r2 < 0.15) confidence = 'Low'
+  else if (!kmInRange || fit.r2 < 0.4 || n < 12) confidence = 'Medium'
+
+  const parts = []
+  if (extreme) parts.push('appraised mileage is far outside comparable listings — value extrapolated, low confidence')
+  else parts.push(kmInRange ? 'mileage-matched to comparable market' : 'appraised mileage near edge of comparable range')
+  if (extra.length) parts.push(`includes ${extra.length} year-adjusted listings at similar km`)
+  if (soldCount) parts.push(`${soldFactor >= 1 ? '+' : '−'}${Math.abs(Math.round((soldFactor - 1) * 1000) / 10)}% from ${soldCount} recent sales near this km`)
+  if (capped) parts.push('held within the market range')
 
   return {
-    price: predicted, basis: 'regression', confidence, slope,
-    compCount: n, kmInRange, extreme,
-    note: extreme
-      ? 'appraised mileage is far outside comparable listings — value extrapolated, low confidence'
-      : kmInRange ? 'mileage-matched to comparable market'
-      : 'appraised mileage near edge of comparable range',
-  };
+    price: predicted, basis: 'curve', confidence,
+    slope: Math.round(df(Math.min(Math.max(km, kmMin), kmMax)) * 1000) / 1000,
+    compCount: active.length, kmInRange, extreme, note: parts.join('; '),
+    curve, soldFactor, soldCount, neighbourCount: extra.length, capped,
+  }
+}
+
+// ONE km-adjusted market, used everywhere a market number is shown: the car's
+// km-matched value becomes the middle, and low/high move by the same amount.
+// `a` is appraisal-shaped: marketLow/Mid/High, odometer, comps (or _comps),
+// optional extraComps (or _nbrComps).
+export function kmAdjustedMarket(a) {
+  const low = Number(a.marketLow), mid = Number(a.marketMid), high = Number(a.marketHigh)
+  if (!(mid > 0)) return null
+  const comps = a.comps || a._comps
+  const km = Number(a.odometer)
+  if (!Array.isArray(comps) || !comps.length || !(km > 0)) return null
+  const pm = priceAtMileage(comps, km, mid, { extraComps: a.extraComps || a._nbrComps })
+  if (!pm || !(pm.price > 0) || pm.basis !== 'curve') return null
+  const shift = pm.price - mid
+  return {
+    low: low > 0 ? Math.round(low + shift) : null,
+    mid: pm.price,
+    high: high > 0 ? Math.round(high + shift) : null,
+    shift: Math.round(shift), pm,
+  }
 }
 
 // Target gross scales with the car's price — you need more margin on an
@@ -211,13 +332,13 @@ export function computeSuggestedBuy(a, dealer) {
   const comps = Array.isArray(a.comps) ? a.comps : null;
   const subjectKm = a.odometer != null && a.odometer !== '' ? Number(a.odometer) : null;
   if (comps && comps.length && Number.isFinite(subjectKm) && subjectKm > 0) {
-    const pm = priceAtMileage(comps, subjectKm, mid);
+    const pm = priceAtMileage(comps, subjectKm, mid, { extraComps: a.extraComps });
     if (pm && pm.price > 0) {
       basisPrice = pm.price;
       kmConfidence = pm.confidence;
       kmExtreme = !!pm.extreme;
       kmNote = pm.note;
-      if (pm.basis === 'regression') {
+      if (pm.basis === 'curve') {
         reasons.push(`Mileage-matched price ${fmt(basisPrice)} at ${Number(subjectKm).toLocaleString('en-CA')} km (${pm.note})`);
       } else {
         reasons.push(`Using median market price ${fmt(basisPrice)} — ${pm.note}`);
