@@ -3,7 +3,7 @@ import { BrowserMultiFormatReader } from '@zxing/browser'
 import { createWorker } from 'tesseract.js'
 import { X, CheckCircle, RotateCw } from 'lucide-react'
 
-const NAV='#1C2D5E', TEAL='#00B4A6', GREEN='#1A7A4A', ORANGE='#C05621', RL='#FF3B30'
+const NAV='#044A7E', TEAL='#F6BD0D', GREEN='#1A7A4A', ORANGE='#C05621', RL='#FF3B30'
 
 function isValidVIN(v){ return !!(v && v.length===17 && /^[A-HJ-NPR-Z0-9]{17}$/.test(v.toUpperCase())) }
 
@@ -211,7 +211,7 @@ export default function VINScanner({ onVINDetected, onClose }){
               {/* the band */}
               <div style={{position:'absolute',top:landscape?'42%':'44%',left:'4%',right:'4%',height:landscape?'16%':'12%',border:`2px solid ${pct>0?TEAL:'rgba(255,255,255,0.7)'}`,borderRadius:8,boxShadow:`0 0 0 9999px rgba(0,0,0,0) , 0 0 ${10+pct/4}px ${pct>0?TEAL:'transparent'}`,transition:'box-shadow 0.2s,border-color 0.2s'}}>
                 {/* progress fill — the "thicker as it reads" cue */}
-                <div style={{position:'absolute',left:0,bottom:0,top:0,width:`${pct}%`,background:`linear-gradient(90deg, rgba(0,180,166,0.05), rgba(0,180,166,0.22))`,borderRight:pct>0&&pct<100?`2px solid ${TEAL}`:'none',transition:'width 0.25s ease-out'}}/>
+                <div style={{position:'absolute',left:0,bottom:0,top:0,width:`${pct}%`,background:`linear-gradient(90deg, rgba(246,189,13,0.05), rgba(246,189,13,0.22))`,borderRight:pct>0&&pct<100?`2px solid ${TEAL}`:'none',transition:'width 0.25s ease-out'}}/>
               </div>
               {/* instruction + live char count */}
               <div style={{position:'absolute',top:'60%',left:0,right:0,textAlign:'center',marginTop:14}}>

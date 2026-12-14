@@ -16,13 +16,17 @@ import { useNavigate, useLocation } from 'react-router-dom'
 import * as XLSX from 'xlsx'
 
 
-// ─── VANTAGE PALETTE (ClickDocs family) ──────────────────────────────
+// ─── VANTAGE PALETTE (TradeLane family) ──────────────────────────────
 const C = {
-  navy:'#1C2D5E', navyLight:'#2B3F80', navyMuted:'rgba(28,45,94,0.07)',
-  navyBorder:'rgba(28,45,94,0.15)',
-  teal:'#00B4A6', tealLight:'#00C8B8', tealMuted:'rgba(0,180,166,0.1)',
-  bg:'#EBEBEB', bgDark:'#E0E0E0', card:'#FFFFFF',
-  textDark:'#1C2D5E', textMid:'#4A5568', textLight:'#8C95A0',
+  // TradeLane palette, so Vantage, TradeLane and the CRM read as one family.
+  // Key names are kept (navy/teal) so the rest of the app needs no rewrite:
+  // "teal" is now the TradeLane yellow, used as a fill; text in that accent
+  // uses tealInk, because yellow text on white can't be read.
+  navy:'#044A7E', navyLight:'#0A5F9E', navyDeep:'#023656', navyMuted:'rgba(4,74,126,0.07)',
+  navyBorder:'rgba(4,74,126,0.15)',
+  teal:'#F6BD0D', tealLight:'#FFD34D', tealMuted:'rgba(246,189,13,0.14)', tealInk:'#8A6000',
+  bg:'#F6F9FC', bgDark:'#E6EDF4', card:'#FFFFFF',
+  textDark:'#04304F', textMid:'#4A5568', textLight:'#8C95A0',
   green:'#1A7A4A', greenBg:'rgba(26,122,74,0.08)',
   orange:'#C05621', orangeBg:'rgba(192,86,33,0.08)',
   red:'#C53030', redBg:'rgba(197,48,48,0.08)',
@@ -119,7 +123,7 @@ const stockNum = () => 'V'+Math.floor(10000+Math.random()*90000);
 let _idCounter = 0;
 const uid = () => `${Date.now().toString(36)}${(_idCounter++).toString(36)}${Math.random().toString(36).slice(2,7)}`;
 const pct = (a,b) => (!a||!b)?null:Math.round((Number(a)/Number(b))*100);
-const gaugeColor = p => !p?C.textLight:p<85?C.green:p<102?C.teal:p<112?C.orange:C.red;
+const gaugeColor = p => !p?C.textLight:p<85?C.green:p<102?C.tealInk:p<112?C.orange:C.red;
 const gaugeLabel = p => !p?'':p<85?'Below Market':p<102?'Competitive':p<112?'Above Market':'Overpriced';
 const ageColor = d => d<15?C.green:d<30?C.orange:C.red;
 
@@ -804,12 +808,12 @@ function CompSet({ comps, myPrice, myKm, myDays, subjectTrim, mode }) {
                         Trim column without adding a cell here shifted every
                         value one column left, so the odometer appeared under
                         Trim. */}
-                    <td style={{...cell,fontFamily:'monospace',fontWeight:800,color:C.teal,whiteSpace:'nowrap'}}>{mp?fmt(mp):'No price'}</td>
-                    <td style={{...cell,color:C.teal,fontWeight:700,maxWidth:150,overflow:'hidden',textOverflow:'ellipsis',whiteSpace:'nowrap'}}>{subjectTrim||'—'}</td>
-                    <td style={{...cell,fontFamily:'monospace',fontWeight:700,color:C.teal}}>{myKm?fmtN(myKm):'—'}</td>
-                    <td style={{...cell,fontWeight:700,color:C.teal}}>{myDays?myDays:'—'}</td>
-                    <td style={{...cell,color:C.teal}}>—</td>
-                    <td style={{...cell,fontWeight:800,color:C.teal}} colSpan={2}>★ Your Vehicle</td>
+                    <td style={{...cell,fontFamily:'monospace',fontWeight:800,color:C.tealInk,whiteSpace:'nowrap'}}>{mp?fmt(mp):'No price'}</td>
+                    <td style={{...cell,color:C.tealInk,fontWeight:700,maxWidth:150,overflow:'hidden',textOverflow:'ellipsis',whiteSpace:'nowrap'}}>{subjectTrim||'—'}</td>
+                    <td style={{...cell,fontFamily:'monospace',fontWeight:700,color:C.tealInk}}>{myKm?fmtN(myKm):'—'}</td>
+                    <td style={{...cell,fontWeight:700,color:C.tealInk}}>{myDays?myDays:'—'}</td>
+                    <td style={{...cell,color:C.tealInk}}>—</td>
+                    <td style={{...cell,fontWeight:800,color:C.tealInk}} colSpan={2}>★ Your Vehicle</td>
                   </tr>
                 );
               }
@@ -889,10 +893,10 @@ function CompSet({ comps, myPrice, myKm, myDays, subjectTrim, mode }) {
               return (
                 <div key="__myvehicle" style={{padding:'10px 14px',borderTop:`1px solid ${C.border}`,background:C.tealMuted,borderLeft:`3px solid ${C.teal}`}}>
                   <div style={{display:'flex',justifyContent:'space-between',alignItems:'center'}}>
-                    <span style={{fontWeight:800,color:C.teal,fontSize:13}}>★ Your Vehicle</span>
-                    <span style={{fontFamily:'monospace',fontWeight:800,color:C.teal,fontSize:15}}>{mp?fmt(mp):'No price'}</span>
+                    <span style={{fontWeight:800,color:C.tealInk,fontSize:13}}>★ Your Vehicle</span>
+                    <span style={{fontFamily:'monospace',fontWeight:800,color:C.tealInk,fontSize:15}}>{mp?fmt(mp):'No price'}</span>
                   </div>
-                  <div style={{display:'flex',gap:12,marginTop:4,fontSize:11,color:C.teal}}>
+                  <div style={{display:'flex',gap:12,marginTop:4,fontSize:11,color:C.tealInk}}>
                     <span>{myKm?fmtN(myKm)+' km':'— km'}</span>{myDays&&<span>{myDays} days</span>}
                   </div>
                 </div>
@@ -965,7 +969,7 @@ function CompSet({ comps, myPrice, myKm, myDays, subjectTrim, mode }) {
   return (
     <div>
       {historyVin&&<CompHistoryModal vin={historyVin} onClose={()=>setHistoryVin(null)}/>}
-      {mode!=='sold'&&active.length>0&&block('', active, 'listed', true, myRank&&<span style={{fontSize:11,fontFamily:'monospace',color:C.teal,background:C.tealMuted,padding:'2px 10px',borderRadius:12}}>Your price ranks #{myRank} of {active.length+1}</span>, 'listed')}
+      {mode!=='sold'&&active.length>0&&block('', active, 'listed', true, myRank&&<span style={{fontSize:11,fontFamily:'monospace',color:C.tealInk,background:C.tealMuted,padding:'2px 10px',borderRadius:12}}>Your price ranks #{myRank} of {active.length+1}</span>, 'listed')}
       {mode!=='listed'&&sold.length>0&&block('Recently Sold · likely', sold, 'sold', false, <span style={{fontSize:10,color:C.textLight}} title="Listing dropped off the market — usually sold, not guaranteed">last 45 days</span>, 'sold')}
     </div>
   );
@@ -974,7 +978,7 @@ function CompSet({ comps, myPrice, myKm, myDays, subjectTrim, mode }) {
 // ─── SHARED COMPONENTS ────────────────────────────────────────────────
 function Btn({children,onClick,variant='primary',size='md',disabled,full,style:sx={},className}) {
   const S={sm:{padding:'6px 14px',fontSize:12},md:{padding:'9px 20px',fontSize:13},lg:{padding:'12px 28px',fontSize:14}};
-  const V={primary:{background:C.navy,color:'#fff',border:'none'},teal:{background:C.teal,color:'#fff',border:'none'},ghost:{background:'transparent',color:C.textMid,border:`1px solid ${C.borderStr}`},danger:{background:C.red,color:'#fff',border:'none'},success:{background:C.green,color:'#fff',border:'none'},outline:{background:'#fff',color:C.navy,border:`1.5px solid ${C.navy}`}};
+  const V={primary:{background:C.navy,color:'#fff',border:'none'},teal:{background:C.teal,color:C.navyDeep,border:'none'},ghost:{background:'transparent',color:C.textMid,border:`1px solid ${C.borderStr}`},danger:{background:C.red,color:'#fff',border:'none'},success:{background:C.green,color:'#fff',border:'none'},outline:{background:'#fff',color:C.navy,border:`1.5px solid ${C.navy}`}};
   return <button className={className} onClick={onClick} disabled={disabled} style={{...S[size],...V[variant],borderRadius:6,fontWeight:600,cursor:disabled?'not-allowed':'pointer',opacity:disabled?0.5:1,display:'inline-flex',alignItems:'center',gap:6,fontFamily:'inherit',transition:'all 0.15s',width:full?'100%':undefined,justifyContent:full?'center':undefined,...sx}}>{children}</button>;
 }
 function Input({value,onChange,placeholder,type='text',style:sx={},autoFocus}) {
@@ -1162,7 +1166,7 @@ function Sec({title,icon:Icon,children,open:def=true,badge,accent,tone,hidden,ba
   // left edge, so sections are easy to tell apart without being loud.
   const TONES={
     navy:{bar:C.navy,head:C.navyMuted,ic:C.navy},
-    teal:{bar:C.teal,head:C.tealMuted,ic:C.teal},
+    teal:{bar:C.teal,head:C.tealMuted,ic:C.tealInk},
     purple:{bar:C.purple,head:C.purpleBg,ic:C.purple},
     blue:{bar:C.blue,head:C.blueBg,ic:C.blue},
     green:{bar:C.green,head:C.greenBg,ic:C.green},
@@ -1357,7 +1361,7 @@ function StickerGenerator({vehicles,dealer,preselected,onBack}) {
               return (
                 <div key={v.id} onClick={()=>toggleVehicle(v.id)} style={{padding:'12px 14px',borderBottom:i<avail.length-1?`1px solid ${C.border}`:'none',display:'flex',alignItems:'center',gap:12,cursor:'pointer',background:selected?C.tealMuted:C.card,transition:'background 0.15s'}} onMouseEnter={e=>{if(!selected)e.currentTarget.style.background=C.navyMuted;}} onMouseLeave={e=>{if(!selected)e.currentTarget.style.background=C.card;}}>
                   <div style={{width:20,height:20,borderRadius:4,border:`2px solid ${selected?C.teal:C.borderStr}`,background:selected?C.teal:C.card,display:'flex',alignItems:'center',justifyContent:'center',flexShrink:0,transition:'all 0.15s'}}>
-                    {selected&&<CheckCircle size={12} color="#fff"/>}
+                    {selected&&<CheckCircle size={12} color={C.navyDeep}/>}
                   </div>
                   <div style={{flex:1}}>
                     <div style={{fontWeight:700,fontSize:13,color:C.navy}}>{v.year} {v.make} {v.model} {v.series}</div>
@@ -1487,7 +1491,7 @@ function DealerSettings({dealer,onSave,showToast}) {
           <input ref={logoRef} type="file" accept="image/*" style={{display:'none'}} onChange={handleLogo}/>
           {d.logo&&<Btn onClick={()=>set('logo',null)} variant="ghost" size="sm" full><X size={12}/>Remove Logo</Btn>}
           <div style={{marginTop:12,padding:'10px 12px',background:C.tealMuted,borderRadius:6,border:`1px solid ${C.teal}`}}>
-            <div style={{fontSize:11,color:C.teal,fontWeight:600,marginBottom:2}}>Logo is used on:</div>
+            <div style={{fontSize:11,color:C.tealInk,fontWeight:600,marginBottom:2}}>Logo is used on:</div>
             <div style={{fontSize:11,color:C.textMid}}>• Window stickers<br/>• Appraisal reports<br/>• Consumer offer documents<br/>• Dashboard header</div>
           </div>
         </Card>
@@ -1587,7 +1591,7 @@ function DealerSettings({dealer,onSave,showToast}) {
                         <span style={{fontSize:14,fontWeight:700,color:C.navy}}>{name}</span>
                         {!hasExplicit&&<span style={{fontSize:10,fontWeight:700,color:C.green,background:C.greenBg,padding:'2px 8px',borderRadius:20}}>FULL ACCESS</span>}
                       </div>
-                      {hasExplicit&&<button onClick={setFullAccess} style={{background:'none',border:'none',color:C.teal,fontSize:11,fontWeight:600,cursor:'pointer',textDecoration:'underline'}}>Grant full access</button>}
+                      {hasExplicit&&<button onClick={setFullAccess} style={{background:'none',border:'none',color:C.tealInk,fontSize:11,fontWeight:600,cursor:'pointer',textDecoration:'underline'}}>Grant full access</button>}
                     </div>
                     <div style={{display:'grid',gridTemplateColumns:'repeat(auto-fill, minmax(240px, 1fr))',gap:8}}>
                       {PERMISSIONS.filter(p=>!p.base).map(perm=>{
@@ -1637,7 +1641,7 @@ function DealerSettings({dealer,onSave,showToast}) {
             </div>
           </div>
           <div style={{marginTop:12,padding:'10px 12px',background:C.tealMuted,borderRadius:6,border:`1px solid ${C.teal}`,fontSize:11,color:C.textMid,lineHeight:1.5}}>
-            <strong style={{color:C.teal}}>How it works:</strong> Suggested Buy = (market mid × your position %) − target gross − recon − costs. Slow markets raise the gross; luxury makes raise the recon; reported history issues lower the number. Carfax is factored in once connected.
+            <strong style={{color:C.tealInk}}>How it works:</strong> Suggested Buy = (market mid × your position %) − target gross − recon − costs. Slow markets raise the gross; luxury makes raise the recon; reported history issues lower the number. Carfax is factored in once connected.
           </div>
         </Card>
 
@@ -1829,8 +1833,8 @@ function LeadsInbox({leads,loading,onRefresh,onOpen,onDismiss,error,filter,onFil
                     {/* Contact — prominent for callback */}
                     <div style={{display:'flex',gap:14,marginTop:10,flexWrap:'wrap'}}>
                       <div style={{display:'flex',alignItems:'center',gap:5,fontSize:13,fontWeight:600,color:C.navy}}><User size={13} color={C.textLight}/>{lead.customer_name}</div>
-                      {lead.customer_phone&&<a href={`tel:${lead.customer_phone}`} style={{display:'flex',alignItems:'center',gap:5,fontSize:13,color:C.teal,fontWeight:600,textDecoration:'none'}}>📞 {lead.customer_phone}</a>}
-                      {lead.customer_email&&<a href={`mailto:${lead.customer_email}`} style={{display:'flex',alignItems:'center',gap:5,fontSize:13,color:C.teal,fontWeight:600,textDecoration:'none'}}><Mail size={13}/>{lead.customer_email}</a>}
+                      {lead.customer_phone&&<a href={`tel:${lead.customer_phone}`} style={{display:'flex',alignItems:'center',gap:5,fontSize:13,color:C.tealInk,fontWeight:600,textDecoration:'none'}}>📞 {lead.customer_phone}</a>}
+                      {lead.customer_email&&<a href={`mailto:${lead.customer_email}`} style={{display:'flex',alignItems:'center',gap:5,fontSize:13,color:C.tealInk,fontWeight:600,textDecoration:'none'}}><Mail size={13}/>{lead.customer_email}</a>}
                     </div>
                     {/* Customer-reported detail chips (appraiser context) */}
                     {(lead.condition_opinion||lead.tire_condition||lead.brake_condition||lead.ownership||(lead.photos&&lead.photos.length)||lead.known_issues)&&(
@@ -1978,7 +1982,7 @@ function CopyVIN({vin}){
   }
   return(
     <button onClick={copy} title={copied?'Copied!':'Copy VIN'} style={{
-      background:copied?C.greenBg:'rgba(28,45,94,0.06)',
+      background:copied?C.greenBg:'rgba(4,74,126,0.06)',
       border:`1px solid ${copied?C.green:C.navyBorder}`,
       borderRadius:5,padding:'4px 7px',
       color:copied?C.green:C.navy,
@@ -2102,20 +2106,20 @@ function openPrintDoc(title, bodyHtml){
   <style>
     @page { size: letter; margin: 0.6in; }
     * { box-sizing: border-box; margin: 0; padding: 0; }
-    body { font-family: -apple-system,BlinkMacSystemFont,'Segoe UI',Inter,sans-serif; color:#1C2D5E; font-size:12px; line-height:1.5; }
-    .pp-head { display:flex; justify-content:space-between; align-items:flex-start; border-bottom:3px solid #1C2D5E; padding-bottom:14px; margin-bottom:18px; }
+    body { font-family: -apple-system,BlinkMacSystemFont,'Segoe UI',Inter,sans-serif; color:#044A7E; font-size:12px; line-height:1.5; }
+    .pp-head { display:flex; justify-content:space-between; align-items:flex-start; border-bottom:3px solid #044A7E; padding-bottom:14px; margin-bottom:18px; }
     .pp-logo { max-height:54px; max-width:220px; object-fit:contain; }
     .pp-dealer h1 { font-size:18px; font-weight:800; }
     .pp-dealer p { font-size:11px; color:#4A5568; }
     .pp-title { text-align:right; }
-    .pp-title h2 { font-size:16px; font-weight:800; color:#00B4A6; text-transform:uppercase; letter-spacing:0.5px; }
+    .pp-title h2 { font-size:16px; font-weight:800; color:#8A6000; text-transform:uppercase; letter-spacing:0.5px; }
     .pp-title p { font-size:10px; color:#8C95A0; }
     .pp-sec { margin-bottom:16px; }
     .pp-sec h3 { font-size:11px; font-weight:700; text-transform:uppercase; letter-spacing:0.6px; color:#8C95A0; border-bottom:1px solid #E0E0E0; padding-bottom:4px; margin-bottom:8px; }
     .pp-grid { display:grid; grid-template-columns:repeat(2,1fr); gap:6px 24px; }
     .pp-row { display:flex; justify-content:space-between; padding:3px 0; border-bottom:1px dotted #E0E0E0; }
     .pp-row .k { color:#4A5568; } .pp-row .v { font-weight:700; font-family:'SFMono-Regular',Consolas,monospace; }
-    .pp-offer { background:#1C2D5E; color:#fff; border-radius:10px; padding:18px 22px; display:flex; justify-content:space-between; align-items:center; margin:8px 0 4px; }
+    .pp-offer { background:#044A7E; color:#fff; border-radius:10px; padding:18px 22px; display:flex; justify-content:space-between; align-items:center; margin:8px 0 4px; }
     .pp-offer .lbl { font-size:11px; text-transform:uppercase; letter-spacing:1px; opacity:0.7; }
     .pp-offer .amt { font-size:34px; font-weight:900; font-family:monospace; letter-spacing:-1px; }
     table { width:100%; border-collapse:collapse; font-size:11px; }
@@ -2126,7 +2130,7 @@ function openPrintDoc(title, bodyHtml){
     .pill { display:inline-block; padding:2px 8px; border-radius:10px; font-size:10px; font-weight:700; }
     .good { background:rgba(26,122,74,0.12); color:#1A7A4A; } .bad { background:rgba(197,48,48,0.12); color:#C53030; }
     @media print { .no-print { display:none !important; } body { -webkit-print-color-adjust:exact; print-color-adjust:exact; } }
-    .pp-btn { background:#1C2D5E; color:#fff; border:none; border-radius:6px; padding:10px 20px; font-size:13px; font-weight:700; cursor:pointer; }
+    .pp-btn { background:#044A7E; color:#fff; border:none; border-radius:6px; padding:10px 20px; font-size:13px; font-weight:700; cursor:pointer; }
     .pp-toolbar { position:sticky; top:0; background:#fff; padding:10px 0 16px; display:flex; gap:8px; justify-content:flex-end; }
   </style></head><body>
   <div class="no-print pp-toolbar"><button class="pp-btn" onclick="window.print()">Print / Save as PDF</button></div>
@@ -2662,7 +2666,7 @@ function AppraisalForm({initial,onSave,onBack,showToast,onConvert,onFinalize,onU
             one row of chrome instead of two. */}
         <div className="hide-desktop" style={{display:'flex',alignItems:'center',gap:7,flexShrink:0}}>
           <div style={{width:24,height:24,borderRadius:6,background:C.navy,display:'flex',alignItems:'center',justifyContent:'center'}}>
-            <span style={{fontSize:11,fontWeight:900,color:'#fff',fontFamily:'monospace',letterSpacing:-1}}>V</span>
+            <span style={{fontSize:11,fontWeight:900,color:C.teal,fontFamily:'monospace',letterSpacing:-1}}>V</span>
           </div>
           <span style={{fontSize:14,fontWeight:800,color:C.navy,letterSpacing:-0.3}}>Vantage</span>
         </div>
@@ -2906,11 +2910,11 @@ function AppraisalForm({initial,onSave,onBack,showToast,onConvert,onFinalize,onU
           it's the evidence you check before deciding what to pay. */}
       {!sub&&(
         <button onClick={()=>{setSub('market');window.scrollTo(0,0);}}
-          style={{width:'100%',display:'flex',alignItems:'center',gap:14,padding:'18px 18px',marginBottom:14,background:C.teal,border:'none',borderRadius:12,cursor:'pointer',fontFamily:'inherit',textAlign:'left',boxShadow:'0 4px 14px rgba(0,180,166,0.28)'}}>
-          <BarChart2 size={22} color="#fff" style={{flexShrink:0}}/>
+          style={{width:'100%',display:'flex',alignItems:'center',gap:14,padding:'18px 18px',marginBottom:14,background:C.teal,border:'none',borderRadius:12,cursor:'pointer',fontFamily:'inherit',textAlign:'left',boxShadow:'0 4px 14px rgba(246,189,13,0.30)'}}>
+          <BarChart2 size={22} color={C.navyDeep} style={{flexShrink:0}}/>
           <div style={{flex:1,minWidth:0}}>
-            <div style={{fontSize:16,fontWeight:800,color:'#fff',letterSpacing:-0.2}}>Comparables</div>
-            <div style={{fontSize:13,color:'rgba(255,255,255,0.85)',marginTop:2,whiteSpace:'nowrap',overflow:'hidden',textOverflow:'ellipsis'}}>
+            <div style={{fontSize:16,fontWeight:800,color:C.navyDeep,letterSpacing:-0.2}}>Comparables</div>
+            <div style={{fontSize:13,color:'rgba(2,54,86,0.80)',marginTop:2,whiteSpace:'nowrap',overflow:'hidden',textOverflow:'ellipsis'}}>
               {(()=>{
                 const n=(a._comps||[]).length||a.activeComps||0;
                 if(ml) return 'Loading…';
@@ -2956,7 +2960,7 @@ function AppraisalForm({initial,onSave,onBack,showToast,onConvert,onFinalize,onU
                   </div>
                 </div>
                 <div style={{minWidth:0}}>
-                  <div style={{...lbl,color:C.teal}}>Your offer</div>
+                  <div style={{...lbl,color:C.tealInk}}>Your offer</div>
                   <Input value={a.appraisedValue} onChange={v=>set('appraisedValue',v)} type="number" placeholder="Enter offer" style={{fontSize:18,fontWeight:700}}/>
                 </div>
                 <div style={{minWidth:0}}>
@@ -3306,8 +3310,9 @@ function AppraisalForm({initial,onSave,onBack,showToast,onConvert,onFinalize,onU
       {!sub&&(()=>{
         const b=(kind)=>({flex:1,minHeight:48,borderRadius:10,fontSize:15,fontWeight:700,cursor:'pointer',fontFamily:'inherit',
           border:kind==='ghost'?`1px solid ${C.borderStr}`:'none',
-          background:kind==='primary'?C.navy:kind==='green'?C.green:'#fff',
-          color:kind==='ghost'?C.textDark:'#fff'});
+          // Make offer is the one call to action here, so it gets the TradeLane yellow.
+          background:kind==='primary'?C.teal:kind==='green'?C.green:'#fff',
+          color:kind==='ghost'?C.textDark:kind==='primary'?C.navyDeep:'#fff'});
         return (
           <div className="appr-actions" style={{position:'sticky',bottom:0,zIndex:40,background:'#fff',borderTop:`1px solid ${C.border}`,margin:'8px -4px 0',padding:'10px 4px calc(10px + env(safe-area-inset-bottom))',display:'flex',gap:8,alignItems:'center'}}>
             {a.status==='purchased'?(
@@ -3708,7 +3713,7 @@ function InventoryList({vehicles,onAdd,onImport,onEdit}) {
             <div style={{display:'flex',gap:3,flexShrink:0}}>
               {v.feeds?.autotrader?.active&&<span style={{fontSize:9,background:'rgba(232,81,35,0.1)',color:'#e85123',padding:'2px 6px',borderRadius:4,fontFamily:'monospace',fontWeight:600}}>AT</span>}
               {v.feeds?.cargurus?.active&&<span style={{fontSize:9,background:'rgba(0,156,252,0.1)',color:'#009cfc',padding:'2px 6px',borderRadius:4,fontFamily:'monospace',fontWeight:600}}>CG</span>}
-              {v.feeds?.website?.active&&<span style={{fontSize:9,background:C.tealMuted,color:C.teal,padding:'2px 6px',borderRadius:4,fontFamily:'monospace',fontWeight:600}}>WEB</span>}
+              {v.feeds?.website?.active&&<span style={{fontSize:9,background:C.tealMuted,color:C.tealInk,padding:'2px 6px',borderRadius:4,fontFamily:'monospace',fontWeight:600}}>WEB</span>}
             </div>
             <div style={{textAlign:'right',flexShrink:0}}>
               {v.listPrice?<div style={{fontSize:15,fontWeight:800,color:C.navy,fontFamily:'monospace'}}>{fmt(v.listPrice)}</div>:<div style={{fontSize:12,color:C.textLight}}>No price</div>}
@@ -3806,7 +3811,7 @@ function VehicleDetail({vehicle:iv,onSave,onBack,showToast,onShowSticker=()=>{},
             {Object.entries(VS).map(([k,s])=><option key={k} value={k}>{s.label}</option>)}
           </select>
           <button onClick={()=>onShowSticker(vRef.current)} style={{display:'flex',alignItems:'center',gap:5,background:C.navyMuted,border:`1px solid ${C.navyBorder}`,borderRadius:7,padding:'8px 12px',fontSize:12,fontWeight:700,color:C.navy,cursor:'pointer',fontFamily:'inherit'}}><Printer size={13}/>Sticker</button>
-          <button onClick={async()=>{const r=await shareVehicle(v,onGetDealer?onGetDealer():null); if(r.copied) showToast('Vehicle info copied to clipboard','success'); else if(r.success) showToast('Shared!','success'); else if(r.reason!=='cancelled') showToast('Tap again or check permissions','error');}} style={{background:C.teal,color:'#fff',border:'none',borderRadius:7,padding:'8px 14px',fontSize:12,fontWeight:700,cursor:'pointer',display:'flex',alignItems:'center',gap:6}}><Share2 size={14}/>Share</button>
+          <button onClick={async()=>{const r=await shareVehicle(v,onGetDealer?onGetDealer():null); if(r.copied) showToast('Vehicle info copied to clipboard','success'); else if(r.success) showToast('Shared!','success'); else if(r.reason!=='cancelled') showToast('Tap again or check permissions','error');}} style={{background:C.teal,color:C.navyDeep,border:'none',borderRadius:7,padding:'8px 14px',fontSize:12,fontWeight:700,cursor:'pointer',display:'flex',alignItems:'center',gap:6}}><Share2 size={14}/>Share</button>
           {v.status==='in_recon'&&<button onClick={()=>up({status:'available'})} style={{display:'flex',alignItems:'center',gap:5,background:C.green,border:'none',borderRadius:7,padding:'8px 14px',fontSize:12,fontWeight:700,color:'#fff',cursor:'pointer',fontFamily:'inherit'}}><CheckCircle size={13}/>Mark Available</button>}
           {v.status==='available'&&<button onClick={()=>up({status:'sold'})} style={{display:'flex',alignItems:'center',gap:5,background:'#fff',border:`1.5px solid ${C.navy}`,borderRadius:7,padding:'8px 14px',fontSize:12,fontWeight:700,color:C.navy,cursor:'pointer',fontFamily:'inherit'}}><Tag size={13}/>Mark Sold</button>}
         </div>
@@ -3852,7 +3857,7 @@ function VehicleDetail({vehicle:iv,onSave,onBack,showToast,onShowSticker=()=>{},
 
             {/* Description */}
             <div style={{marginTop:12}}>
-              <div style={{display:'flex',alignItems:'center',justifyContent:'space-between',marginBottom:6}}><div style={{fontSize:11,fontWeight:600,color:C.textMid}}>Listing Description{(v.photos||[]).length>0?<span style={{fontSize:9,color:C.teal,fontWeight:600,marginLeft:6}}>· reads your {v.photos.length} photo{v.photos.length>1?'s':''} for options</span>:''}</div><Btn onClick={genDesc} disabled={dl||!v.year} size="sm"><Sparkles size={11} style={{animation:dl?'spin 1s linear infinite':undefined}}/>{dl?'Generating...':'AI Generate'}</Btn></div>
+              <div style={{display:'flex',alignItems:'center',justifyContent:'space-between',marginBottom:6}}><div style={{fontSize:11,fontWeight:600,color:C.textMid}}>Listing Description{(v.photos||[]).length>0?<span style={{fontSize:9,color:C.tealInk,fontWeight:600,marginLeft:6}}>· reads your {v.photos.length} photo{v.photos.length>1?'s':''} for options</span>:''}</div><Btn onClick={genDesc} disabled={dl||!v.year} size="sm"><Sparkles size={11} style={{animation:dl?'spin 1s linear infinite':undefined}}/>{dl?'Generating...':'AI Generate'}</Btn></div>
               <textarea value={v.description} onChange={e=>up({description:e.target.value})} placeholder="Enter description or click AI Generate..." rows={3} style={{width:'100%',padding:'10px 12px',background:'#fff',border:`1px solid ${C.borderStr}`,borderRadius:7,fontSize:13,fontFamily:'inherit',resize:'vertical',outline:'none',boxSizing:'border-box',lineHeight:1.6}}/>
             </div>
 
@@ -3894,7 +3899,7 @@ function VehicleDetail({vehicle:iv,onSave,onBack,showToast,onShowSticker=()=>{},
           {/* Advertising / Feeds (inventory-specific) */}
           <Sec title="Advertising" icon={Radio} open={false} badge={v.feeds&&Object.values(v.feeds).some(f=>f&&f.active)?'Live':null}>
             <p style={{fontSize:12,color:C.textLight,marginBottom:10}}>Requires at least one photo and a list price.</p>
-            {[{key:'autotrader',label:'AutoTrader.ca',color:'#e85123',sub:'XML feed · every 4 hrs'},{key:'cargurus',label:'CarGurus.ca',color:'#009cfc',sub:'CSV/XML feed · every 4 hrs'},{key:'website',label:'Dealer Website',color:C.navy,sub:'Real-time · instant'},{key:'auction',label:'Public Auction',color:C.teal,sub:'Next auction event'}].map(f=>{
+            {[{key:'autotrader',label:'AutoTrader.ca',color:'#e85123',sub:'XML feed · every 4 hrs'},{key:'cargurus',label:'CarGurus.ca',color:'#009cfc',sub:'CSV/XML feed · every 4 hrs'},{key:'website',label:'Dealer Website',color:C.navy,sub:'Real-time · instant'},{key:'auction',label:'Public Auction',color:C.tealInk,sub:'Next auction event'}].map(f=>{
               const active=v.feeds?.[f.key]?.active;const ready=v.photos?.length>0&&v.listPrice&&v.year;
               return <div key={f.key} style={{background:'#fff',border:`1.5px solid ${active?f.color:C.border}`,borderRadius:8,padding:'10px 12px',display:'flex',alignItems:'center',gap:10,marginBottom:8}}>
                 <div style={{width:30,height:30,borderRadius:7,background:active?f.color:C.navyMuted,display:'flex',alignItems:'center',justifyContent:'center',flexShrink:0}}><Globe size={14} color={active?'#fff':C.navy}/></div>
@@ -3920,7 +3925,7 @@ function VehicleDetail({vehicle:iv,onSave,onBack,showToast,onShowSticker=()=>{},
             <div style={{display:'grid',gridTemplateColumns:'repeat(auto-fit,minmax(135px,1fr))',gap:10,marginBottom:10}}>
               {[{f:'listPrice',l:'List Price ($)'},{f:'unitCost',l:'Unit Cost ($)'},{f:'reconCost',l:'Recon ($)'}].map(x=>(
                 <div key={x.f} style={{minWidth:0}}>
-                  <label style={{display:'block',fontSize:10,fontWeight:600,color:x.f==='listPrice'?C.teal:C.textMid,marginBottom:4}}>{x.l}</label>
+                  <label style={{display:'block',fontSize:10,fontWeight:600,color:x.f==='listPrice'?C.tealInk:C.textMid,marginBottom:4}}>{x.l}</label>
                   <input type="number" value={v[x.f]||''} disabled={!can('savePrices')} title={!can('savePrices')?'Requires the Save vehicle prices permission':undefined} onChange={e=>up({[x.f]:e.target.value})} style={{width:'100%',padding:'8px 10px',background:can('savePrices')?'#fff':C.navyMuted,border:`1px solid ${C.borderStr}`,borderRadius:6,fontSize:13,color:can('savePrices')?C.textDark:C.textLight,fontFamily:'inherit',outline:'none',boxSizing:'border-box',fontWeight:x.f==='listPrice'?700:400,cursor:can('savePrices')?'text':'not-allowed'}}/>
                 </div>
               ))}
@@ -3935,13 +3940,13 @@ function VehicleDetail({vehicle:iv,onSave,onBack,showToast,onShowSticker=()=>{},
                 <div style={{marginBottom:12,maxWidth:480,background:C.tealMuted,border:`1px solid ${C.teal}`,borderRadius:10,padding:'12px 14px'}}>
                   <div style={{display:'flex',alignItems:'center',justifyContent:'space-between',flexWrap:'wrap',gap:8}}>
                     <div style={{display:'flex',alignItems:'center',gap:8}}>
-                      <Sparkles size={15} color={C.teal}/>
-                      <span style={{fontSize:11,fontWeight:800,color:C.teal,textTransform:'uppercase',letterSpacing:0.5}}>Suggested List Price</span>
+                      <Sparkles size={15} color={C.tealInk}/>
+                      <span style={{fontSize:11,fontWeight:800,color:C.tealInk,textTransform:'uppercase',letterSpacing:0.5}}>Suggested List Price</span>
                     </div>
-                    <span style={{fontSize:20,fontWeight:800,color:C.teal,fontFamily:'monospace'}}>{fmt(v.suggestedListPrice)}</span>
+                    <span style={{fontSize:20,fontWeight:800,color:C.tealInk,fontFamily:'monospace'}}>{fmt(v.suggestedListPrice)}</span>
                   </div>
                   <div style={{marginTop:6,fontSize:11,color:C.textMid,lineHeight:1.4}}>Based on {basisText}{v.suggestedListBasis==='cost-up'?' (market was below your margin floor)':''}.</div>
-                  <button onClick={()=>up({listPrice:String(v.suggestedListPrice)})} style={{marginTop:10,background:C.teal,color:'#fff',border:'none',borderRadius:7,padding:'8px 14px',fontSize:12,fontWeight:700,cursor:'pointer'}}>Use this price →</button>
+                  <button onClick={()=>up({listPrice:String(v.suggestedListPrice)})} style={{marginTop:10,background:C.teal,color:C.navyDeep,border:'none',borderRadius:7,padding:'8px 14px',fontSize:12,fontWeight:700,cursor:'pointer'}}>Use this price →</button>
                   <div style={{marginTop:8,fontSize:9.5,color:C.textLight,fontStyle:'italic'}}>A suggestion based on your pricing strategy and the market — set your own price above if you prefer.</div>
                 </div>
               );
@@ -4161,7 +4166,7 @@ function ReportsPage({vehicles,appraisals,dealer,showToast}){
           <StatCard label="Total Appraisals" value={appraisals.length}/>
           <StatCard label="Finalized" value={finalized.length} color={C.purple}/>
           <StatCard label="Average Offer" value={fmt(avgOffer)}/>
-          <StatCard label="Conversion" value={conversion+'%'} color={C.teal}/>
+          <StatCard label="Conversion" value={conversion+"%"} color={C.tealInk}/>
         </div>
         <Card style={{overflow:'hidden',marginBottom:16}}>
           <div style={{padding:'10px 14px',borderBottom:`1px solid ${C.border}`,fontWeight:700,fontSize:13,color:C.navy,background:C.navyMuted}}>By Status</div>
@@ -4766,7 +4771,7 @@ export default function Vantage() {
             {dealer.logo?(
               <img src={dealer.logo} style={{maxHeight:32,objectFit:'contain'}} alt={dealer.name}/>
             ):(
-              <div style={{width:32,height:32,borderRadius:7,background:C.navy,display:'flex',alignItems:'center',justifyContent:'center'}}><span style={{fontSize:13,fontWeight:900,color:'#fff',fontFamily:'monospace',letterSpacing:-1}}>V</span></div>
+              <div style={{width:32,height:32,borderRadius:7,background:C.navy,display:'flex',alignItems:'center',justifyContent:'center'}}><span style={{fontSize:13,fontWeight:900,color:C.teal,fontFamily:'monospace',letterSpacing:-1}}>V</span></div>
             )}
             <div style={{display:'flex',alignItems:'center'}}>
               <span style={{fontSize:15,fontWeight:800,color:C.navy,letterSpacing:-0.3}}>Vantage</span>
@@ -4801,7 +4806,7 @@ export default function Vantage() {
           {dealer.logo?(
             <img src={dealer.logo} style={{maxHeight:26,objectFit:'contain'}} alt={dealer.name}/>
           ):(
-            <div style={{width:28,height:28,borderRadius:7,background:C.navy,display:'flex',alignItems:'center',justifyContent:'center'}}><span style={{fontSize:13,fontWeight:900,color:'#fff',fontFamily:'monospace',letterSpacing:-1}}>V</span></div>
+            <div style={{width:28,height:28,borderRadius:7,background:C.navy,display:'flex',alignItems:'center',justifyContent:'center'}}><span style={{fontSize:13,fontWeight:900,color:C.teal,fontFamily:'monospace',letterSpacing:-1}}>V</span></div>
           )}
           <span style={{fontSize:15,fontWeight:800,color:C.navy,letterSpacing:-0.3}}>Vantage</span>
         </div>
@@ -4870,8 +4875,8 @@ export default function Vantage() {
           {k:'more',l:'More',I:MoreVertical,on:showMore||cur==='leads'||cur==='reports'||cur==='settings',badge:leads.length||null},
         ].map(n=>(
           <button key={n.k} onClick={()=>{ if(n.k==='more'){setShowMore(m=>!m);return;} setShowMore(false); nav(n.k); }}
-            style={{display:'flex',flexDirection:'column',alignItems:'center',justifyContent:'center',gap:3,background:'none',border:'none',padding:'6px 8px',minHeight:48,cursor:'pointer',flex:1,color:n.on?'#1C2D5E':'#5F6B7A',position:'relative'}}>
-            <n.I size={20} color={n.on?'#1C2D5E':'#5F6B7A'}/>
+            style={{display:'flex',flexDirection:'column',alignItems:'center',justifyContent:'center',gap:3,background:'none',border:'none',padding:'6px 8px',minHeight:48,cursor:'pointer',flex:1,color:n.on?C.navy:'#5F6B7A',position:'relative'}}>
+            <n.I size={20} color={n.on?C.navy:'#5F6B7A'}/>
             {n.badge>0&&<span style={{position:'absolute',top:2,right:'50%',marginRight:-20,background:C.orange,color:'#fff',borderRadius:10,padding:'0 6px',fontSize:13,fontWeight:700,lineHeight:'18px'}}>{n.badge}</span>}
             <span style={{fontSize:13,fontWeight:n.on?700:500}}>{n.l}</span>
           </button>
